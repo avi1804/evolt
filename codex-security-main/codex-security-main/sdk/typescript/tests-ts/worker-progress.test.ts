@@ -1,0 +1,139 @@
+import { expect, test } from "bun:test";
+import {
+  scanProgressUpdatesFromEvent,
+  workerStatusFromEvent,
+} from "../src/worker-progress.js";
+
+function message(text: string) {
+  return { type: "item.completed", item: { type: "agent_message", text } };
+}
+
+function command(output: string) {
+  return {
+    type: "item.completed",
+    item: { type: "command_execution", aggregated_output: output },
+  };
+}
+
+function progress(completed: number) {
+  return `CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":${completed},"filesTotal":2}`;
+}
+
+function dispatch(started: number) {
+  return `CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","started":${started},"planned":2}`;
+}
+
+test("ignores incomplete and unrelated events", () => {
+  const text = `${progress(1)}\n${dispatch(1)}`;
+  for (const event of [
+    { ...message(text), type: "item.started" },
+    { ...message(text), type: "item.updated" },
+    { type: "item.completed", item: null },
+    {
+      type: "item.completed",
+      item: { type: "reasoning", text, aggregated_output: text },
+    },
+    { type: "item.completed", item: { type: "agent_message", text: null } },
+    message(`Example: ${progress(1)}\nExample: ${dispatch(1)}`),
+    message(
+      "CODEX_SECURITY_SCAN_PROGRESS not-json\nCODEX_SECURITY_WORKER_STATUS null",
+    ),
+    message(
+      'CODEX_SECURITY_SCAN_PROGRESS {"phase":"ranking","filesCompleted":1,"filesTotal":2}\n' +
+        'CODEX_SECURITY_WORKER_STATUS {"phase":"discovery","started":1,"planned":2,"filesCompleted":1,"filesTotal":2}',
+    ),
+  ]) {
+    expect(workerStatusFromEvent(event)).toBeNull();
+    expect(scanProgressUpdatesFromEvent(event)).toEqual([]);
+  }
+});
+
+test("reports valid progress in order through mixed command output, ignoring dispatch markers", () => {
+  const event = command(
+    [
+      progress(0),
+      "--- server.py ---",
+      progress(3),
+      dispatch(1),
+      progress(2),
+    ].join("\n"),
+  );
+  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+    { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
+    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+  ]);
+  expect(workerStatusFromEvent(event)).toBeNull();
+});
+
+test("reads multiple updates, extra fields and large worker counts after verbose output", () => {
+  const event = message(
+    [
+      "x".repeat(65 * 1024),
+      'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":2048,"started":1025,"timestamp":1}',
+      'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":1,"filesTotal":2,"path":"/repository"}',
+      progress(2),
+    ].join("\n"),
+  );
+  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+    { phase: "discovery", filesCompleted: 1, filesTotal: 2 },
+    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+  ]);
+  expect(workerStatusFromEvent(event)).toEqual({
+    kind: "dispatch",
+    phase: "ranking",
+    planned: 2048,
+    started: 1025,
+  });
+});
+
+test("ignores command output inside indented and nested Markdown fences", () => {
+  const event = command(
+    [
+      "   ````markdown",
+      "````text",
+      progress(0),
+      "```",
+      progress(1),
+      "   ````  ",
+      "Inline ``` is not a fence.",
+      progress(2),
+    ].join("\n"),
+  );
+  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+  ]);
+});
+
+test("reports only the live progress and dispatch after a tilde-fenced example", () => {
+  const event = message(
+    [
+      "~~~text",
+      "```",
+      progress(1),
+      dispatch(1),
+      "~~~",
+      progress(2),
+      dispatch(2),
+    ].join("\n"),
+  );
+  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+  ]);
+  expect(workerStatusFromEvent(event)).toEqual({
+    kind: "dispatch",
+    phase: "ranking",
+    planned: 2,
+    started: 2,
+  });
+});
+
+test("requires a single live dispatch marker", () => {
+  expect(
+    workerStatusFromEvent(message(["```text", dispatch(1), "```"].join("\n"))),
+  ).toBeNull();
+  for (const count of [0, 1]) {
+    expect(
+      workerStatusFromEvent(message(`${dispatch(1)}\n${dispatch(count)}`)),
+    ).toBeNull();
+  }
+});

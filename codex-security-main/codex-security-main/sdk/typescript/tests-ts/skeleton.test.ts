@@ -1,0 +1,420 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { describe, expect, expectTypeOf, test } from "bun:test";
+import packageJson from "../package.json" with { type: "json" };
+import { parse } from "smol-toml";
+import {
+  type AttackPathDataflow,
+  type AttackPathReachability,
+  CodexSecurity,
+} from "../src/index.js";
+import { bashCommand, runCommand } from "./support/shell.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { workflow, type WorkflowStep } from "./support/workflow.js";
+
+describe("TypeScript package skeleton", () => {
+  const ci = workflow("node-ci");
+  const quality = workflow("test-quality");
+
+  expectTypeOf<AttackPathDataflow["transformations"]>().toEqualTypeOf<
+    string[] | undefined
+  >();
+  expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
+    string | undefined
+  >();
+
+  test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
+    for (const version of ["22.13.0", "22.14.0", "24.0.0", "26.0.0"]) {
+      expect(
+        Bun.semver.satisfies(version, packageJson.engines.node),
+        version,
+      ).toBe(true);
+    }
+    for (const version of ["22.12.0", "23.5.0", "25.0.0", "27.0.0"]) {
+      expect(
+        Bun.semver.satisfies(version, packageJson.engines.node),
+        version,
+      ).toBe(false);
+    }
+  });
+
+  function requiredSteps(steps: WorkflowStep[], names: string[]) {
+    const selected = steps.filter(
+      (step) => names.includes(step.name!) && !step["continue-on-error"],
+    );
+    expect(selected.map((step) => step.name)).toEqual(names);
+    return selected;
+  }
+
+  test("runs Bun once per OS and checks every supported Node runtime with the installed package", () => {
+    expect(ci.jobs["test"]?.strategy?.matrix).toEqual({
+      os: ["ubuntu-latest", "macos-latest"],
+      shard: [1, 2, 3, 4, 5, 6],
+    });
+    expect(ci.jobs["compatibility"]?.strategy?.matrix).toBe(
+      "${{ fromJSON(needs.classify-changes.outputs.compatibility-matrix) }}",
+    );
+    expect(ci.jobs["windows-test"]?.strategy?.matrix).toEqual({
+      shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+    });
+    const steps = ci.jobs["compatibility"]!.steps!;
+    const [python, inspection] = requiredSteps(steps, [
+      "Set up Python on Windows",
+      "Inspect installed package",
+    ]);
+    expect(python).toMatchObject({
+      if: "runner.os == 'Windows'",
+      with: { "python-version": "3.12" },
+    });
+    expect(python?.uses).toMatch(/^actions\/setup-python@[a-f0-9]{40}$/);
+    expect([false, "false"]).not.toContain(
+      python?.with?.["update-environment"],
+    );
+    expect(inspection).toMatchObject({
+      run: "node scripts/check-package.mjs ../../dist/*.tgz",
+      shell: "bash",
+    });
+    expect(inspection?.if).toBeUndefined();
+    expect(
+      steps.some((step) => step.uses?.startsWith("oven-sh/setup-bun@")),
+    ).toBe(false);
+  });
+
+  test("reuses npm downloads on a lockfile miss within the same platform and architecture", async () => {
+    const [setup, resolver, restore] = requiredSteps(
+      ci.jobs["compatibility"]!.steps!,
+      [
+        "Set up Node.js",
+        "Resolve npm download cache",
+        "Restore previous npm downloads",
+        "Inspect installed package",
+      ],
+    );
+    expect(setup?.with?.["cache"]).toBe("npm");
+    const key = "${{ steps.node.outputs.cache-primary-key }}";
+    expect(resolver?.env?.["PRIMARY_CACHE_KEY"]).toBe(key);
+    expect(resolver?.if).toBe("steps.node.outputs.cache-hit != 'true'");
+    expect(restore?.uses).toStartWith("actions/cache/restore@");
+    expect(restore).toMatchObject({
+      if: resolver!.if,
+      with: {
+        path: "${{ steps.npm-cache.outputs.path }}",
+        key,
+        "restore-keys": "${{ steps.npm-cache.outputs.restore-prefix }}",
+      },
+    });
+
+    await using fixture = await scopedTemporaryDirectory("npm cache ");
+    const cache = join(fixture.path, "downloads");
+    const result = await runCommand(
+      bashCommand(),
+      ["-e", "-c", resolver!.run!],
+      {
+        cwd: fixture.path,
+        env: {
+          ...process.env,
+          npm_config_cache: cache,
+          GITHUB_OUTPUT: "output",
+          PRIMARY_CACHE_KEY: `node-cache-Windows-arm64-npm-${"a".repeat(64)}`,
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const output = await readFile(join(fixture.path, "output"), "utf8");
+    expect(output.trim().split(/\r?\n/u)).toEqual([
+      `path=${cache}`,
+      "restore-prefix=node-cache-Windows-arm64-npm-",
+    ]);
+  });
+
+  test("randomizes tests and keeps the default and Windows CI timeouts", async () => {
+    const bunConfig = parse(
+      await readFile(new URL("../bunfig.toml", import.meta.url), "utf8"),
+    );
+    expect(packageJson.scripts.test).toBe(
+      "node --run build:plugin && bun test --timeout 30000 ./tests-ts",
+    );
+    expect(bunConfig).toMatchObject({ test: { randomize: true } });
+    expect(packageJson.scripts["test:ci"]).toContain("pnpm run test ");
+    expect(
+      ci.jobs["test"]?.steps?.find(({ name }) => name === "Test")?.run,
+    ).toContain("--seed=${{ github.run_number }}");
+    expect(ci.jobs["windows-test"]?.steps).toContainEqual(
+      expect.objectContaining({
+        run: "node --experimental-strip-types sdk/typescript/scripts/run-ci-tests.mts ${{ matrix.shard }}/14 --seed=${{ github.run_number }}",
+      }),
+    );
+  });
+
+  test("covers the Python runtime floor and native platform paths", () => {
+    const job = ci.jobs["plugin-source"]!;
+    expect(job.strategy?.matrix).toBe(
+      "${{ fromJSON(needs.classify-changes.outputs.python-matrix) }}",
+    );
+    const testStep = job.steps!.find(
+      ({ name }) => name === "Test Python source contracts",
+    )!;
+    expect(testStep.env?.["PYTEST_MARKERS"]).toBe("${{ matrix.markers }}");
+    expect(testStep.run).toContain(
+      'python -m pytest plugins/codex-security/tests -m "$PYTEST_MARKERS"',
+    );
+    expect(testStep).not.toHaveProperty("if");
+    expect(testStep).not.toHaveProperty("continue-on-error");
+    expect(
+      job.steps!.find(({ uses }) => uses === "./.github/actions/setup-tools"),
+    ).toMatchObject({
+      if: "matrix.os == 'ubuntu-latest' && matrix.python == '3.12'",
+      with: { compile: true },
+    });
+  });
+
+  test("requires a nonempty native Python report without skips", () => {
+    const step = ci.jobs["plugin-source"]!.steps!.find(
+      ({ name }) => name === "Require native platform coverage",
+    )!;
+    expect(step).toMatchObject({
+      if: "runner.os != 'Linux'",
+      run: "python .github/scripts/require_native_python_report.py",
+    });
+    expect(step).not.toHaveProperty("continue-on-error");
+  });
+
+  test("requires the deterministic eval suites and their cross-project dependency pin", () => {
+    const requiredSteps = ci.jobs["eval-contracts"]!.steps!.filter(
+      (step) => !step.if && !step["continue-on-error"],
+    );
+    expect(requiredSteps).toContainEqual(
+      expect.objectContaining({
+        "working-directory": "evals/triage-finding",
+        run: "node --run test:deterministic",
+      }),
+    );
+    const commands = requiredSteps.map((step) => step.run).join("\n");
+    for (const suite of [
+      "secret-discovery",
+      "standard-time-budget",
+      "workflow-routing",
+    ]) {
+      expect(commands).toContain(`--test evals/${suite}/test_*.mts`);
+    }
+    expect(commands).toContain(
+      "bun test sdk/typescript/tests-ts/codex-dependency-pins.test.ts",
+    );
+    const setup = requiredSteps.find(
+      (step) => step.uses === "./.github/actions/setup-tools",
+    );
+    expect(setup?.with?.["node-version"]).toBe("24.15.0");
+    expect(
+      String(setup?.with?.["cache-dependency-path"]).trim().split("\n"),
+    ).toEqual([
+      "sdk/typescript/pnpm-lock.yaml",
+      "plugins/codex-security/mcp-app/pnpm-lock.yaml",
+      "evals/triage-finding/pnpm-lock.yaml",
+    ]);
+  });
+
+  test("checks one archive and restores its plugin before every test shard", () => {
+    const [, upload] = requiredSteps(ci.jobs["package"]!.steps!, [
+      "Inspect archive contents",
+      "Upload package for this commit",
+    ]);
+    expect(upload?.with).toMatchObject({
+      name: "package-${{ github.sha }}",
+      "if-no-files-found": "error",
+    });
+    for (const name of ["test", "windows-test", "mcp", "compatibility"]) {
+      const job = ci.jobs[name]!;
+      expect(job.needs).toContain("package");
+      expect(
+        job.steps!.find(
+          ({ name }) => name === "Download package for this commit",
+        )?.with,
+      ).toEqual({ name: "package-${{ github.sha }}", path: "dist" });
+    }
+    for (const [job, testStep] of [
+      ["test", "Test"],
+      ["windows-test", "Test shard ${{ matrix.shard }}"],
+      ["mcp", "Test MCP app"],
+    ] as const) {
+      const [restore] = requiredSteps(ci.jobs[job]!.steps!, [
+        "Restore bundled plugin",
+        testStep,
+      ]);
+      expect(restore?.run).toContain("package/_bundled_plugin");
+    }
+  });
+
+  test("runs static checks independently and keeps diagnostic uploads non-blocking", () => {
+    const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
+    expect(ci.jobs["static-checks"]?.needs).toBe("classify-changes");
+    expect(ci.jobs["package"]?.needs).toBe("classify-changes");
+    for (const [name, job] of [
+      ["Check plugin source boundary", "package"],
+      ["Typecheck", "static-checks"],
+      ["Check formatting", "static-checks"],
+      ["Check MCP formatting", "static-checks"],
+      ["Audit production dependencies", "static-checks"],
+    ] as const) {
+      expect(
+        ci.jobs[job]!.steps!.filter((step) => step.name === name),
+      ).toHaveLength(1);
+    }
+    for (const name of [
+      "Upload test reports",
+      "Upload Windows test reports",
+      "Upload MCP test reports",
+      "Upload Python test reports",
+    ]) {
+      expect(steps.find((step) => step.name === name)).toMatchObject({
+        if: "always()",
+        "continue-on-error": true,
+      });
+    }
+  });
+
+  test("keeps machine-wide policy changes out of shared and diagnostic shards", () => {
+    const windows = ci.jobs["windows-test"]!.steps!;
+    expect(
+      windows.find((step) => step.name === "Test shard ${{ matrix.shard }}")
+        ?.env?.["CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST"],
+    ).toBe("false");
+    expect(
+      windows.find(
+        (step) => step.name === "Test machine-wide PowerShell policy",
+      ),
+    ).toMatchObject({
+      if: "matrix.shard == 3 && runner.environment == 'github-hosted'",
+      env: { CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "true" },
+      "timeout-minutes": 7,
+      run: "bun test --timeout 360000 ./tests-ts/windows-machine-policy.test.ts",
+    });
+    expect(Object.keys(quality.on).sort()).toEqual([
+      "schedule",
+      "workflow_call",
+      "workflow_dispatch",
+    ]);
+    expect(ci.jobs).not.toHaveProperty("test-quality");
+    expect(quality.env?.["CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST"]).toBe(
+      "false",
+    );
+    expect(quality.env?.["CODEX_SECURITY_INTEGRATION"]).toBe("0");
+  });
+
+  test("keeps shard layouts reproducible and report uploads rerunnable", () => {
+    const runner = quality.jobs["runner"]!;
+    const seed =
+      "${{ github.event_name == 'pull_request' && 1 || github.run_number }}";
+    expect(quality.env).not.toHaveProperty("CODEX_SECURITY_PROPERTY_SEED");
+    expect(runner.env?.["CODEX_SECURITY_PROPERTY_SEED"]).toBe(seed);
+    for (const trigger of ["workflow_call", "workflow_dispatch"]) {
+      expect(quality.on[trigger]).toMatchObject({
+        inputs: { "compare-layouts": { type: "boolean", default: true } },
+      });
+    }
+    expect(quality.jobs["properties"]).toMatchObject({
+      env: { CODEX_SECURITY_PROPERTY_SEED: "${{ github.run_number }}" },
+      strategy: {
+        matrix: { os: ["ubuntu-latest", "macos-latest", "windows-latest"] },
+      },
+    });
+    for (const job of [
+      runner,
+      ci.jobs["test"]!,
+      ci.jobs["windows-test"]!,
+      quality.jobs["mutation"]!,
+    ]) {
+      expect(
+        job.steps!.filter(({ uses }) => uses?.startsWith("oven-sh/setup-bun@")),
+      ).toMatchObject([{ with: { "bun-version-file": ".bun-version" } }]);
+      for (const step of job.steps!) {
+        expect(step.run ?? "").not.toMatch(
+          /--(?:parallel|isolate)(?:[=\s]|$)/u,
+        );
+      }
+    }
+    const [ripgrep, execution] = requiredSteps(runner.steps!, [
+      "Install ripgrep",
+      "Test shard layout",
+    ]);
+    expect(ripgrep).toMatchObject({
+      if: "runner.os == 'Linux'",
+      run: ci.jobs["test"]!.steps!.find(
+        (step) => step.name === "Install ripgrep",
+      )?.run,
+    });
+    expect(execution).toMatchObject({
+      "working-directory": "sdk/typescript",
+    });
+    expect(execution?.run).toContain(
+      "scripts/run-ci-tests.mts ${{ env.SHARD }}",
+    );
+    expect(execution?.run).toContain(
+      "--seed=${{ env.CODEX_SECURITY_PROPERTY_SEED }}",
+    );
+
+    const uploads = [...Object.values(ci.jobs), ...Object.values(quality.jobs)]
+      .flatMap((job) => job.steps ?? [])
+      .filter((step) => step.uses?.startsWith("actions/upload-artifact@"));
+    for (const upload of uploads) {
+      expect(upload.with?.["overwrite"]).toBe(true);
+    }
+    expect(
+      uploads.find((step) => step.name === "Upload mutation report"),
+    ).toMatchObject({ "continue-on-error": true });
+    const runnerUpload = uploads.find(
+      (step) => step.name === "Upload runner report",
+    );
+    expect(runnerUpload).not.toHaveProperty("continue-on-error");
+    expect(runnerUpload?.with?.["name"]).toBe("runner-${{ env.REPORT_ID }}");
+    expect(runner.env?.["SHARD"]).toBe(
+      "${{ matrix.target.shard }}/${{ matrix.target.count }}",
+    );
+    expect(runner.env?.["REPORT_ID"]).toBe(
+      "${{ matrix.target.os }}-${{ matrix.target.mode }}-${{ matrix.target.shard }}",
+    );
+    expect(
+      quality.jobs["mutation"]?.steps!.find(
+        (step) => step.name === "Run mutation trial",
+      ),
+    ).not.toHaveProperty("continue-on-error");
+  });
+
+  test("builds packages without a preinstalled package manager", () => {
+    for (const script of [
+      packageJson.scripts.build,
+      packageJson.scripts["build:plugin"],
+      packageJson.scripts.prepack,
+    ]) {
+      expect(script).not.toMatch(/\b(?:pnpm|npm|bun)\b/u);
+    }
+  });
+
+  test("blocks CI and releases when the production dependency audit fails", () => {
+    expect(packageJson.scripts["audit:prod"]).toBe(
+      "pnpm audit --prod --audit-level high",
+    );
+    for (const { jobs } of [ci, workflow("node-release")]) {
+      const audits = Object.values(jobs)
+        .flatMap((job) => job.steps ?? [])
+        .filter((step) => step.name === "Audit production dependencies");
+      expect(audits.length).toBeGreaterThan(0);
+      for (const audit of audits) {
+        expect(audit).not.toHaveProperty("continue-on-error");
+        expect(audit.run).toMatch(
+          /^(?:sfw )?pnpm --dir sdk\/typescript run audit:prod$/u,
+        );
+      }
+    }
+  });
+
+  test("the client identifies the SDK and executable dependencies shipped with the package", async () => {
+    const client = new CodexSecurity();
+    expect(client.metadata).toEqual({
+      sdk: "@openai/codex-sdk",
+      sdkVersion: packageJson.dependencies["@openai/codex-sdk"],
+      executable: "@openai/codex",
+      executableVersion: packageJson.dependencies["@openai/codex"],
+    });
+    await client.close();
+  });
+});

@@ -1,0 +1,2699 @@
+import { sha256 } from "./support/finding-identity.js";
+import { readJson, readJsonLines } from "./support/json.js";
+import { cancelInspection } from "./support/workbench-fakes.js";
+import {
+  publicationData,
+  publisherProcess,
+  readPid,
+} from "./support/publication.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { nodeCommand } from "./support/shell.js";
+import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { writeFileSync } from "node:fs";
+import * as filesystem from "node:fs/promises";
+import { CodexSecurityError } from "../src/errors.js";
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import {
+  InternalLinearError,
+  NetworkLinearError,
+  UnknownLinearError,
+} from "@linear/sdk";
+import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import { requestMetadata } from "./support/request-metadata.js";
+import { VERSION } from "../src/version.js";
+import {
+  forceTerminatePublicationProcesses,
+  publishScanInternal,
+  terminatePublicationProcessGroup,
+  type PublicationCodexResult,
+  type PublishScanDependencies,
+  type PublishScanOptions,
+  type PublishScanProgress,
+  type PublishedScanIssue,
+  type PublishScanResult,
+} from "../src/publish.js";
+import type {
+  PreparedPublicationIssue,
+  PreparedScanPublication,
+} from "../src/publication.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { rejecting, throwing } from "./support/errors.js";
+import type { PublicationTelemetry } from "../src/publication-telemetry.js";
+
+const copyPublishedIssues: PublishScanDependencies["recordPublishedIssues"] =
+  async (_prepared, issues) => {
+    return [...issues];
+  };
+
+test.each(["failed", "canceled"] as const)(
+  "observes publication %s before preparation and preserves the original error",
+  async (outcome) => {
+    const controller = new AbortController();
+    const reason = new Error("Synthetic preparation failure");
+    if (outcome === "canceled") controller.abort(reason);
+    const observations: PublicationTelemetry[] = [];
+    let preparations = 0;
+    await expect(
+      publishScanInternal(
+        "scan",
+        {
+          ...OPTIONS,
+          signal: controller.signal,
+          onTelemetry: (event) => {
+            observations.push(event);
+            throw new Error("Synthetic observer failure");
+          },
+        },
+        dependencies(preparedPublication(), {
+          prepare: async () => {
+            preparations++;
+            throw reason;
+          },
+        }),
+      ),
+    ).rejects.toBe(reason);
+    expect(preparations).toBe(outcome === "canceled" ? 0 : 1);
+    expect(observations).toEqual([
+      expect.objectContaining({
+        destination: "linear",
+        outcome,
+        attempted: false,
+        counts: {
+          selected: null,
+          submitted: 0,
+          created: 0,
+          reused: 0,
+          acknowledged: 0,
+          failed: 0,
+        },
+      }),
+    ]);
+  },
+);
+
+for (const [fileName, cleanupFails] of [
+  ["issues.jsonl", false],
+  ["publication.json", false],
+  ["publication.json", true],
+] as const) {
+  const title = `cleans failed handoff construction: ${fileName}, cleanupFails=${cleanupFails}`;
+  test(title, async () => {
+    if (runTestInSubprocess(import.meta.path, title)) return;
+    const publication = preparedPublication();
+    const runCodex = mock(async () => successfulCodexResult());
+    const recordPublishedIssues = mock(copyPublishedIssues);
+    const writeReceipt = mock(async () => undefined);
+    const onProgress = mock(() => undefined);
+    const injected = dependencies(publication, {
+      runCodex,
+      recordPublishedIssues,
+      writeReceipt,
+    });
+    const root = publicationHandoffRoot(injected);
+    const sibling = join(root, "existing-evidence");
+    await mkdir(sibling, { recursive: true });
+    await writeFile(join(sibling, "keep"), "existing evidence");
+    const failure = new Error("Synthetic initial handoff write failure");
+    const originalWrite = filesystem.writeFile;
+    const originalRemove = filesystem.rm;
+    let directory = "";
+    using _write = spyOn(filesystem, "writeFile").mockImplementation(
+      async (...args) => {
+        const file = String(args[0]);
+        if (basename(file) === fileName) {
+          directory = dirname(file);
+          await originalWrite(
+            file,
+            fileName === "issues.jsonl" ? "" : "{",
+            args[2],
+          );
+          throw failure;
+        }
+        return originalWrite(...args);
+      },
+    );
+    using remove = spyOn(filesystem, "rm").mockImplementation(
+      async (...args) => {
+        if (cleanupFails) throw new Error("Synthetic cleanup failure");
+        return originalRemove(...args);
+      },
+    );
+    await expect(
+      publishScanInternal("scan", { ...OPTIONS, onProgress }, injected),
+    ).rejects.toBe(failure);
+    expect(directory).not.toBe("");
+    if (cleanupFails) expect(remove.mock.calls[0]?.[0]).toBe(directory);
+    expect(await readFile(join(sibling, "keep"), "utf8")).toBe(
+      "existing evidence",
+    );
+    if (cleanupFails) {
+      expect(await readFile(join(directory, fileName), "utf8")).toBe("{");
+    } else {
+      expect(await readdir(root)).toEqual(["existing-evidence"]);
+    }
+    expect(runCodex).not.toHaveBeenCalled();
+    expect(recordPublishedIssues).not.toHaveBeenCalled();
+    expect(writeReceipt).not.toHaveBeenCalled();
+    expect(onProgress).not.toHaveBeenCalled();
+  });
+}
+
+test("returns completed publication when cancellation arrives during receipt persistence", async () => {
+  const publication = preparedPublication();
+  const controller = new AbortController();
+  const receipts: PublishScanResult[] = [];
+  const result = await publishScanInternal(
+    "scan",
+    { ...OPTIONS, signal: controller.signal },
+    dependencies(publication, {
+      writeReceipt: async (receipt) => {
+        receipts.push(receipt);
+        controller.abort(new Error("Cancellation after saved receipt"));
+      },
+    }),
+  );
+  expect(receipts).toHaveLength(1);
+  expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
+});
+
+test("preserves unreadable handoff diagnostics when every connector outcome failed", async () => {
+  const publication = preparedPublication();
+  const receipts: PublishScanResult[] = [];
+  const injected = dependencies(publication, {
+    runCodex: async (_command, _args, input) => {
+      const file = publicationData(input).handoffFile;
+      await rename(file, `${file}.saved`);
+      await mkdir(file);
+      return successfulCodexResult(
+        issueEvent(publication.issues[0]!, {
+          status: "failed",
+          error: "Synthetic connector failure",
+        }),
+      );
+    },
+    writeReceipt: async (receipt) => {
+      receipts.push(structuredClone(receipt));
+    },
+  });
+  await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toThrow(
+    "EISDIR",
+  );
+  expect(receipts.length).toBeGreaterThan(0);
+  for (const receipt of receipts) {
+    expect(receipt.indeterminate).toBe(true);
+    expect(receipt.warnings?.join(" ")).toContain("EISDIR");
+    expect(receipt.failed[0]?.error).toBe("Synthetic connector failure");
+  }
+});
+
+function issueMapping(record: Record<string, unknown>) {
+  return [record["findingId"], record["issueIdentifier"]];
+}
+
+const OPTIONS: PublishScanOptions = {
+  destination: "linear",
+  teamId: "team-example",
+  projectId: "project-example",
+};
+const CLAIM_COLLISION_ERROR =
+  "Codex wrote a Linear publication that reused or relabeled a claim across incompatible publication evidence.";
+const { temporaryDirectory, cleanup, temporaryDirectories } =
+  createApiTestFixtures("codex-security-publication-environment-", false);
+
+afterEach(cleanup);
+
+function preparedPublication(
+  count = 1,
+  scanId = "scan-example",
+): PreparedScanPublication {
+  return {
+    scanId,
+    scanDirectory: join(tmpdir(), "completed-scan"),
+    destination: {
+      type: "linear",
+      teamId: OPTIONS.teamId,
+      projectId: OPTIONS.projectId,
+    },
+    issues: Array.from({ length: count }, (_, index) => ({
+      findingId: `finding-${index + 1}`,
+      occurrenceId: `occurrence-${index + 1}`,
+      title: `[Codex Security][HIGH] Synthetic finding ${index + 1}`,
+      description: [
+        `**Finding ID:** finding-${index + 1}`,
+        `**Occurrence ID:** occurrence-${index + 1}`,
+        "",
+        `Finding ${index + 1}`,
+        "",
+        "```ts",
+        "unsafe(input)",
+        "```",
+      ].join("\n"),
+      priority: 2,
+    })),
+  };
+}
+
+function toolEvent(
+  issue: PreparedPublicationIssue,
+  options: {
+    status?: "completed" | "failed";
+    error?: string;
+    identifier?: string;
+    url?: string;
+  } = {},
+) {
+  const identifier = options.identifier ?? `SEC-${issue.findingId.slice(8)}`;
+  const url = options.url ?? `https://linear.app/example/issue/${identifier}`;
+  const status = options.status ?? "completed";
+  const response: { result?: unknown; error?: { message: string } } =
+    status === "failed"
+      ? { error: { message: options.error ?? "Issue creation failed." } }
+      : { result: { content: [], structured_content: { identifier, url } } };
+  return {
+    type: "item.completed",
+    item: {
+      id: `tool-${issue.findingId}`,
+      type: "mcp_tool_call",
+      server: "codex_apps",
+      tool: "linear_save_issue",
+      arguments: {
+        team: OPTIONS.teamId,
+        project: OPTIONS.projectId,
+        title: issue.title,
+        description: issue.description,
+        ...(issue.priority === undefined ? {} : { priority: issue.priority }),
+      },
+      status,
+      ...response,
+    },
+  };
+}
+
+function issueEvent(...args: Parameters<typeof toolEvent>) {
+  return JSON.stringify(toolEvent(...args));
+}
+
+function issueEventWithResult(
+  issue: PreparedPublicationIssue,
+  result: unknown,
+) {
+  const event = toolEvent(issue);
+  event.item.result = result;
+  return JSON.stringify(event);
+}
+
+function dependencies(
+  publication: PreparedScanPublication,
+  {
+    invocation = {},
+    ...overrides
+  }: Partial<PublishScanDependencies> & {
+    invocation?: Partial<PublicationCodexResult>;
+  } = {},
+): PublishScanDependencies {
+  const stateDirectory = join(
+    tmpdir(),
+    `codex-security-publication-test-${randomUUID()}`,
+  );
+  temporaryDirectories.track(stateDirectory);
+  return {
+    environment: {
+      ...process.env,
+      CODEX_SECURITY_LINEAR_API_KEY: "",
+      CODEX_SECURITY_STATE_DIR: stateDirectory,
+    },
+    prepare: async () => publication,
+    resolveCodex: () => ({ command: "synthetic-codex" }),
+    runCodex: async () => ({
+      exitCode: 0,
+      stdout: publication.issues.map((issue) => issueEvent(issue)).join("\n"),
+      stderr: "",
+      ...invocation,
+    }),
+    preparePublicationStore: async () => undefined,
+    recordPublishedIssues: async (_publication, issues) => [...issues],
+    writeReceipt: async () => undefined,
+    ...overrides,
+  };
+}
+
+function publish(
+  publication: PreparedScanPublication,
+  options: PublishScanOptions,
+  overrides: Parameters<typeof dependencies>[1],
+) {
+  return publishScanInternal(
+    publication.scanDirectory,
+    options,
+    dependencies(publication, overrides),
+  );
+}
+
+type LinearClient = ReturnType<
+  NonNullable<PublishScanDependencies["linearClient"]>
+>;
+type LinearIssueInput = Parameters<LinearClient["createIssue"]>[0];
+
+function linearApiClient(
+  publication: PreparedScanPublication,
+  options: {
+    configured?: (apiKey: string) => void;
+    create?: (
+      input: LinearIssueInput,
+      signal: AbortSignal | null | undefined,
+    ) => Promise<void> | void;
+    result?: (
+      input: LinearIssueInput,
+      index: number,
+    ) => { identifier: string; url: string };
+    response?: (
+      input: LinearIssueInput,
+      index: number,
+    ) =>
+      | {
+          success: boolean;
+          issue: Promise<{ identifier: string; url: string } | undefined>;
+        }
+      | undefined;
+  } = {},
+): NonNullable<PublishScanDependencies["linearClient"]> {
+  return ({ apiKey, signal, redirect }) => {
+    expect(redirect).toBe("error");
+    options.configured?.(apiKey ?? "");
+    return {
+      users: async (query: Parameters<LinearClient["users"]>[0]) => {
+        expect(query?.filter?.email).toEqual({
+          eqIgnoreCase: "teammate@example.test",
+        });
+        return { nodes: [{ id: "assignee-from-email" }] };
+      },
+      createIssue: async (input: LinearIssueInput) => {
+        await options.create?.(input, signal);
+        const index = publication.issues.findIndex(
+          ({ title }) => title === input.title,
+        );
+        const response = options.response?.(input, index);
+        if (response !== undefined) return response;
+        const identifier = `SEC-${index + 1}`;
+        const result = options.result?.(input, index) ?? {
+          identifier,
+          url: `https://linear.app/example/issue/${identifier}`,
+        };
+        return {
+          success: true,
+          issue: Promise.resolve(result),
+        };
+      },
+    } as unknown as LinearClient;
+  };
+}
+
+function handoffRecord(
+  publication: PreparedScanPublication,
+  issue: PreparedPublicationIssue,
+  options: {
+    identifier?: string;
+    identifierKey?: "issueIdentifier" | "identifier" | "id";
+    url?: string;
+    error?: string;
+  } = {},
+): Record<string, unknown> {
+  return {
+    scanId: publication.scanId,
+    findingId: issue.findingId,
+    occurrenceId: issue.occurrenceId,
+    ...(options.error === undefined
+      ? {
+          [options.identifierKey ?? "issueIdentifier"]:
+            options.identifier ?? `SEC-${issue.findingId.slice(8)}`,
+          ...(options.url === undefined ? {} : { url: options.url }),
+        }
+      : { error: options.error }),
+    arguments: {
+      team: publication.destination.teamId,
+      ...(publication.destination.projectId === undefined
+        ? {}
+        : { project: publication.destination.projectId }),
+      title: issue.title,
+      description: issue.description,
+      ...(issue.priority === undefined ? {} : { priority: issue.priority }),
+    },
+  };
+}
+
+async function writeHandoff(
+  input: string,
+  records: readonly (Record<string, unknown> | string)[],
+): Promise<void> {
+  const { handoffFile } = publicationData(input);
+  await appendFile(
+    handoffFile,
+    `${records
+      .map((record) =>
+        typeof record === "string" ? record : JSON.stringify(record),
+      )
+      .join("\n")}\n`,
+    "utf8",
+  );
+}
+
+function publicationHandoffRoot(injected: PublishScanDependencies): string {
+  return join(
+    injected.environment!["CODEX_SECURITY_STATE_DIR"]!,
+    "publications",
+    "linear",
+    "handoffs",
+  );
+}
+
+async function retainedRecords(injected: PublishScanDependencies) {
+  const root = publicationHandoffRoot(injected);
+  const entries = await readdir(root);
+  expect(entries).toHaveLength(1);
+  return readJsonLines<Record<string, unknown>>(
+    join(root, entries[0]!, "issues.jsonl"),
+  );
+}
+
+async function publicationEventsFile(handoffFile: string): Promise<string> {
+  const directory = dirname(handoffFile);
+  const files = (await readdir(directory)).filter(
+    (name) => name.startsWith("events-") && name.endsWith(".jsonl"),
+  );
+  expect(files).toHaveLength(1);
+  return join(directory, files[0]!);
+}
+
+describe("skip-recorded publication", () => {
+  test("forwards cancellation into read-only history inspection", async () => {
+    const publication = preparedPublication();
+    const controller = new AbortController();
+    const reason = new Error("Retry inspection canceled.");
+    await expect(
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, skipExisting: true, signal: controller.signal },
+        dependencies(publication, {
+          inspectPublicationStore: cancelInspection(controller, reason),
+          preparePublicationStore: rejecting(
+            "Canceled retries must not write history.",
+          ),
+          resolveCodex: throwing("Canceled retries must not start Codex."),
+        }),
+      ),
+    ).rejects.toBe(reason);
+  });
+
+  test("keeps the default create-new behavior and makes opt-in previews read-only", async () => {
+    const publication = preparedPublication(2);
+    const recorded: PublishedScanIssue = {
+      findingId: "finding-1",
+      occurrenceId: "occurrence-1",
+      issueIdentifier: "SEC-101",
+    };
+    const injected = dependencies(publication, {
+      inspectPublicationStore: async (prepared) => {
+        expect(prepared).toBe(publication);
+        return [recorded];
+      },
+      preparePublicationStore: rejecting("Previews must not write history."),
+      resolveCodex: throwing("Previews must not start Codex."),
+      runCodex: rejecting("Previews must not start Codex."),
+      writeReceipt: rejecting("Previews must not write receipts."),
+    });
+    const ordinary = await publishScanInternal(
+      "scan",
+      { ...OPTIONS, dryRun: true },
+      {
+        ...injected,
+        inspectPublicationStore: rejecting("Ordinary previews stay offline."),
+      },
+    );
+    expect(ordinary).toEqual({
+      scanId: "scan-example",
+      uploadId: "scan-example",
+      destination: publication.destination,
+      created: [],
+      failed: [],
+      counts: { findings: 2, created: 0, failed: 0 },
+      dryRun: true,
+      issues: publication.issues,
+      telemetry: expect.objectContaining({
+        outcome: "preview",
+        attempted: false,
+      }),
+    });
+    expect(ordinary).not.toHaveProperty("skipped");
+    const preview = await publishScanInternal(
+      "scan",
+      { ...OPTIONS, dryRun: true, skipExisting: true },
+      injected,
+    );
+    expect(preview.issues).toEqual([publication.issues[1]!]);
+    expect(preview.skipped).toEqual([recorded]);
+    expect(preview.counts).toEqual({
+      findings: 2,
+      created: 0,
+      failed: 0,
+      skipped: 1,
+    });
+  });
+
+  test("does nothing remotely or locally when every finding is already recorded", async () => {
+    const publication = preparedPublication();
+    const recorded: PublishedScanIssue = {
+      findingId: "finding-1",
+      occurrenceId: "occurrence-1",
+      issueIdentifier: "SEC-101",
+    };
+    const result = await publishScanInternal(
+      "scan",
+      { ...OPTIONS, skipExisting: true },
+      dependencies(publication, {
+        inspectPublicationStore: async () => [recorded],
+        preparePublicationStore: unexpectedPublicationWork,
+        resolveCodex: throwing("Nothing needs publication."),
+        linearClient: throwing("Nothing needs publication."),
+        recordPublishedIssues: unexpectedPublicationWork,
+        writeReceipt: unexpectedPublicationWork,
+      }),
+    );
+    expect(result.created).toEqual([]);
+    expect(result.skipped).toEqual([recorded]);
+    expect(result.counts).toEqual({
+      findings: 1,
+      created: 0,
+      failed: 0,
+      skipped: 1,
+    });
+    expect(result.telemetry).toMatchObject({
+      outcome: "completed",
+      attempted: false,
+      counts: {
+        selected: 1,
+        submitted: 0,
+        reused: 1,
+        created: 0,
+        acknowledged: 0,
+        failed: 0,
+      },
+    });
+  });
+
+  test("progress counts pending issues while telemetry reports the whole selection", async () => {
+    const publication = preparedPublication(2);
+    const updates: PublishScanProgress[] = [];
+    const result = await publish(
+      publication,
+      { ...OPTIONS, skipExisting: true, onProgress: (e) => updates.push(e) },
+      {
+        inspectPublicationStore: async () => [
+          {
+            findingId: "finding-1",
+            occurrenceId: "occurrence-1",
+            issueIdentifier: "SEC-101",
+          },
+        ],
+        invocation: { stdout: issueEvent(publication.issues[1]!) },
+      },
+    );
+    expect(result.telemetry).toMatchObject({
+      destination: "linear",
+      outcome: "completed",
+      attempted: true,
+      counts: {
+        selected: 2,
+        submitted: 1,
+        reused: 1,
+        created: 1,
+        acknowledged: 1,
+        failed: 0,
+      },
+    });
+    expect(updates[0]).toEqual({
+      type: "started",
+      scanId: publication.scanId,
+      total: 1,
+    });
+    expect(updates.at(-1)).toEqual({
+      type: "completed",
+      created: 1,
+      failed: 0,
+      total: 1,
+    });
+  });
+
+  test("stops an opt-in retry when its history cannot be verified", async () => {
+    const publication = preparedPublication();
+    await expect(
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, skipExisting: true },
+        dependencies(publication, {
+          inspectPublicationStore: rejecting("History is unavailable."),
+          resolveCodex: throwing("Must not publish without verified history."),
+        }),
+      ),
+    ).rejects.toThrow("History is unavailable.");
+  });
+});
+describe("direct Linear API publication", () => {
+  test("leaves issues unassigned unless an email or user ID is selected", async () => {
+    for (const scenario of [
+      { requested: undefined, assigned: undefined, teamOnly: false },
+      {
+        requested: "teammate@example.test",
+        assigned: "assignee-from-email",
+        teamOnly: true,
+      },
+      { requested: "user-123", assigned: "user-123", teamOnly: false },
+    ]) {
+      const publication = preparedPublication();
+      if (scenario.teamOnly) delete publication.destination.projectId;
+      const inputs = mock((_input: LinearIssueInput) => {});
+      const configured = mock<(key: string) => void>();
+      const injected = dependencies(publication, {
+        linearClient: linearApiClient(publication, {
+          configured,
+          create: inputs,
+        }),
+        resolveCodex: throwing("Direct publication must not start Codex."),
+      });
+      injected.environment!["CODEX_SECURITY_LINEAR_API_KEY"] =
+        "environment-key";
+      const result = await publishScanInternal(
+        publication.scanDirectory,
+        {
+          destination: "linear",
+          teamId: OPTIONS.teamId,
+          ...(scenario.teamOnly ? {} : { projectId: OPTIONS.projectId }),
+          ...(scenario.requested === undefined
+            ? {}
+            : { linearApiKey: "explicit-key", assigneeId: scenario.requested }),
+        },
+        injected,
+      );
+
+      expect(configured.mock.lastCall?.[0] ?? "").toBe(
+        scenario.requested === undefined ? "environment-key" : "explicit-key",
+      );
+      expect(inputs.mock.calls.map(([value]) => value)).toEqual([
+        {
+          teamId: OPTIONS.teamId,
+          ...(scenario.teamOnly ? {} : { projectId: OPTIONS.projectId }),
+          title: publication.issues[0]!.title,
+          description: publication.issues[0]!.description,
+          priority: 2,
+          ...(scenario.assigned === undefined
+            ? {}
+            : { assigneeId: scenario.assigned }),
+        },
+      ]);
+      if (scenario.assigned === undefined) {
+        expect(inputs.mock.calls[0]?.[0]).not.toHaveProperty("assigneeId");
+      }
+      expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
+    }
+  });
+
+  test("direct publication distinguishes rejected writes from missing acknowledgements", async () => {
+    const publication = preparedPublication(7);
+    const sdkErrors = [
+      new NetworkLinearError(),
+      new UnknownLinearError(),
+      new InternalLinearError(),
+    ];
+    const diagnostics = [
+      "lost response",
+      "status unknown",
+      "server error",
+      "readback failed",
+      "Linear did not create an issue.",
+      "permission denied",
+    ];
+    const receipts: PublishScanResult[] = [];
+    const persisted = mock(copyPublishedIssues);
+    const progress: PublishScanProgress[] = [];
+    const injected = dependencies(publication, {
+      linearClient: linearApiClient(publication, {
+        response: (_input, index) => {
+          const error = sdkErrors[index];
+          if (error) {
+            error.message = diagnostics[index]!;
+            throw error;
+          }
+          if (index === 3)
+            return {
+              success: true,
+              issue: Promise.reject(new Error("readback failed")),
+            };
+          if (index === 4)
+            return { success: true, issue: Promise.resolve(undefined) };
+          if (index === 5) throw new Error("permission denied");
+          return undefined;
+        },
+      }),
+      recordPublishedIssues: persisted,
+      writeReceipt: recordReceipts(receipts),
+    });
+    await expect(
+      publishScanInternal(
+        "scan",
+        {
+          ...OPTIONS,
+          linearApiKey: "key",
+          onProgress: (e) => progress.push(e),
+        },
+        injected,
+      ),
+    ).rejects.toThrow("could not verify every completed mutation");
+    expect(persisted.mock.lastCall?.[1].map((i) => i.issueIdentifier)).toEqual([
+      "SEC-7",
+    ]);
+    const failures = diagnostics.map((error, index) => ({
+      findingId: `finding-${index + 1}`,
+      error,
+    }));
+    expect(receipts.at(-1)).toMatchObject({
+      indeterminate: true,
+      created: [{ findingId: "finding-7", issueIdentifier: "SEC-7" }],
+      failed: failures,
+    });
+    expect(
+      progress
+        .filter((e) => e.type === "issue_completed")
+        .map((e) => e.issueIdentifier ?? e.error),
+    ).toEqual([...diagnostics, "SEC-7"]);
+    const handoffs = await retainedRecords(injected);
+    expect(handoffs).toHaveLength(7);
+    for (const failure of failures) {
+      const record = handoffs.find((r) => r["findingId"] === failure.findingId);
+      expect(record?.["error"]).toBe(failure.error);
+      expect(record?.["possibleMutation"]).toBe(
+        failure.findingId === "finding-6" ? undefined : true,
+      );
+    }
+  });
+
+  test("optional observers cannot block direct publication or its receipt", async () => {
+    const publication = preparedPublication();
+    const events: string[] = [];
+    const receipts: PublishScanResult[] = [];
+    const result = await publish(
+      publication,
+      {
+        ...OPTIONS,
+        linearApiKey: "key",
+        onProgress: (event) => {
+          events.push(event.type);
+          if (event.type === "started") throw new Error("Display failed");
+          if (event.type === "handoff_recorded")
+            return new Promise<void>(() => {});
+          return Promise.reject(new Error("Display rejected"));
+        },
+      },
+      {
+        linearClient: linearApiClient(publication),
+        writeReceipt: recordReceipts(receipts),
+      },
+    );
+    expect(result.created.map((i) => i.issueIdentifier)).toEqual(["SEC-1"]);
+    expect(receipts.at(-1)).toEqual(result);
+    expect(events).toEqual([
+      "started",
+      "handoff_recorded",
+      "issue_completed",
+      "completed",
+    ]);
+  });
+
+  test("later direct handoff rows remain readable after consecutive short and failed appends", async () => {
+    const publication = preparedPublication(21);
+    const failure = new Error("append failed");
+    const created = mock(() => {});
+    const persisted = mock(copyPublishedIssues);
+    const writeReceipt = mock(async () => {});
+    const recorded: string[] = [];
+    const injected = dependencies(publication, {
+      linearClient: linearApiClient(publication, { create: created }),
+      recordPublishedIssues: persisted,
+      writeReceipt,
+    });
+    const append = filesystem.appendFile;
+    let attempts = 0;
+    let handoffFile = "";
+    using _append = spyOn(filesystem, "appendFile").mockImplementation(
+      async (file, data, options) => {
+        if (
+          typeof file !== "string" ||
+          !file.startsWith(publicationHandoffRoot(injected)) ||
+          !file.endsWith("issues.jsonl")
+        )
+          return append(file, data, options);
+        handoffFile = file;
+        const text = String(data);
+        // Fail before writing, in the middle of two rows, before a newline and after a full row.
+        const cut = [0, 6, 6, text.length - 1, text.length][attempts++];
+        if (cut === undefined) return append(file, data, options);
+        await append(file, text.slice(0, cut), options);
+        throw failure;
+      },
+    );
+    const pending = publishScanInternal(
+      "scan",
+      {
+        ...OPTIONS,
+        linearApiKey: "key",
+        onProgress: (e) => {
+          if (e.type === "handoff_recorded") recorded.push(e.findingId);
+        },
+      },
+      injected,
+    );
+    await expect(pending).rejects.toMatchObject({
+      cause: failure,
+      message: expect.stringMatching(
+        /append failed.*recover it before retrying/u,
+      ),
+    });
+    expect(created).toHaveBeenCalledTimes(20);
+    expect(persisted).not.toHaveBeenCalled();
+    expect(writeReceipt).not.toHaveBeenCalled();
+    expect(recorded).toEqual(
+      publication.issues.slice(5, 20).map((i) => i.findingId),
+    );
+    const lines = (await readFile(handoffFile, "utf8"))
+      .split("\n")
+      .filter(Boolean);
+    expect(lines.slice(0, 2).map((partial) => partial.length)).toEqual([5, 5]);
+    expect(lines.slice(2).map((line) => JSON.parse(line))).toEqual(
+      publication.issues.slice(3, 20).map((issue, index) =>
+        handoffRecord(publication, issue, {
+          url: `https://linear.app/example/issue/SEC-${index + 4}`,
+        }),
+      ),
+    );
+  });
+
+  test("completes direct batches before continuing and preserves individual failures", async () => {
+    const publication = preparedPublication(23);
+    const updates: PublishScanProgress[] = [];
+    let started = 0;
+    let completed = 0;
+    let completedAtFirstHandoffProgress: number | undefined;
+    let completedAtFirstIssueProgress: number | undefined;
+    const firstBatchStarted = Promise.withResolvers<void>();
+    const result = await publish(
+      publication,
+      {
+        ...OPTIONS,
+        linearApiKey: "synthetic-key",
+        onProgress: (event) => {
+          updates.push(event);
+          if (event.type === "handoff_recorded" && event.recorded === 1)
+            completedAtFirstHandoffProgress = completed;
+          if (
+            event.type === "issue_completed" &&
+            completedAtFirstIssueProgress === undefined
+          ) {
+            completedAtFirstIssueProgress = completed;
+          }
+        },
+      },
+      {
+        linearClient: linearApiClient(publication, {
+          create: async (input) => {
+            const index = publication.issues.findIndex(
+              ({ title }) => title === input.title,
+            );
+            started += 1;
+            if (started === 20) firstBatchStarted.resolve();
+            if (index < 20) await firstBatchStarted.promise;
+            else expect(completed).toBeGreaterThanOrEqual(20);
+            completed += 1;
+            if (index === 21) throw new Error("Linear rejected this finding.");
+          },
+        }),
+      },
+    );
+
+    expect(started).toBe(23);
+    expect(result.counts).toEqual({ findings: 23, created: 22, failed: 1 });
+    expect(result.failed).toEqual([
+      { findingId: "finding-22", error: "Linear rejected this finding." },
+    ]);
+    expect(completedAtFirstHandoffProgress).toBe(20);
+    expect(completedAtFirstIssueProgress).toBe(23);
+    expect(
+      updates.filter((event) => event.type === "handoff_recorded"),
+    ).toHaveLength(23);
+    expect(
+      updates
+        .filter((event) => event.type === "issue_completed")
+        .map((event) => event.findingId),
+    ).toEqual(publication.issues.map((issue) => issue.findingId));
+  });
+
+  test("does not emit terminal direct successes before duplicate identity reconciliation", async () => {
+    const publication = preparedPublication(3);
+    const duplicateIdentifier = "SYNTH-DUPLICATE";
+    const duplicateUrl = "https://linear.app/example/issue/SYNTH-DUPLICATE";
+    const updates: PublishScanProgress[] = [];
+    const receipts: PublishScanResult[] = [];
+    let persisted: string[] = [];
+    const injected = dependencies(publication, {
+      linearClient: linearApiClient(publication, {
+        result: (_input, index) =>
+          index < 2
+            ? {
+                identifier: duplicateIdentifier,
+                url: duplicateUrl,
+              }
+            : {
+                identifier: "SEC-3",
+                url: "https://linear.app/example/issue/SEC-3",
+              },
+      }),
+      recordPublishedIssues: async (_prepared, issues) => {
+        persisted = issues.map(({ issueIdentifier }) => issueIdentifier);
+        return [...issues];
+      },
+      writeReceipt: recordReceipts(receipts),
+    });
+
+    await expect(
+      publishScanInternal(
+        publication.scanDirectory,
+        {
+          ...OPTIONS,
+          linearApiKey: "synthetic-key",
+          onProgress: (event) => updates.push(event),
+        },
+        injected,
+      ),
+    ).rejects.toThrow(/could not verify every completed mutation/u);
+
+    expect(persisted).toEqual(["SEC-3"]);
+    expect(
+      updates
+        .filter((e) => e.type === "issue_completed")
+        .map((e) => e.issueIdentifier ?? e.error),
+    ).toEqual([CLAIM_COLLISION_ERROR, CLAIM_COLLISION_ERROR, "SEC-3"]);
+    expect(receipts.at(-1)).toMatchObject({
+      indeterminate: true,
+      created: [{ findingId: "finding-3", issueIdentifier: "SEC-3" }],
+      failed: [
+        { findingId: "finding-1", error: CLAIM_COLLISION_ERROR },
+        { findingId: "finding-2", error: CLAIM_COLLISION_ERROR },
+      ],
+      counts: { findings: 3, created: 1, failed: 2 },
+    });
+
+    expect(
+      (await retainedRecords(injected)).map((r) => r["issueIdentifier"]),
+    ).toEqual([duplicateIdentifier, duplicateIdentifier, "SEC-3"]);
+  });
+
+  test("a canceled direct retry drains the active batch and leaves the next batch unsubmitted", async () => {
+    const publication = preparedPublication(23);
+    const recorded = {
+      findingId: publication.issues[0]!.findingId,
+      occurrenceId: publication.issues[0]!.occurrenceId,
+      issueIdentifier: "SEC-1",
+    };
+    const controller = new AbortController();
+    const firstBatchStarted = Promise.withResolvers<void>();
+    const releaseBatch = Promise.withResolvers<void>();
+    let started = 0;
+    let stopped = 0;
+    let persisted: string[] = [];
+    const writeReceipt = mock(async (_result: PublishScanResult) => {});
+    const injected = dependencies(publication, {
+      inspectPublicationStore: async (prepared) => {
+        expect(prepared).toBe(publication);
+        return [recorded];
+      },
+      linearClient: linearApiClient(publication, {
+        create: async (_input, signal) => {
+          started += 1;
+          if (started === 20) {
+            firstBatchStarted.resolve();
+          }
+          await releaseBatch.promise;
+          if (signal?.aborted) {
+            stopped += 1;
+            throw new Error("Publication canceled.");
+          }
+        },
+      }),
+      recordPublishedIssues: async (prepared, issues) => {
+        expect(prepared).toBe(publication);
+        persisted = issues.map(({ issueIdentifier }) => issueIdentifier);
+        return [...issues];
+      },
+      writeReceipt,
+    });
+
+    const publicationPromise = publishScanInternal(
+      publication.scanDirectory,
+      {
+        ...OPTIONS,
+        linearApiKey: "synthetic-key",
+        signal: controller.signal,
+        skipExisting: true,
+      },
+      injected,
+    );
+    await firstBatchStarted.promise;
+    controller.abort("external cancellation");
+    releaseBatch.resolve();
+    await expect(publicationPromise).rejects.toThrow(
+      /publication handoff remains at/u,
+    );
+
+    expect({ started, stopped, persisted }).toEqual({
+      started: 20,
+      stopped: 0,
+      persisted: Array.from({ length: 20 }, (_, index) => `SEC-${index + 2}`),
+    });
+    const receipt = writeReceipt.mock.lastCall?.[0];
+    expect(receipt?.skipped).toEqual([recorded]);
+    expect(receipt).toMatchObject({
+      counts: {
+        findings: 23,
+        created: 20,
+        failed: 2,
+        skipped: 1,
+      },
+    });
+    expect(
+      (await retainedRecords(injected)).map((r) => r["issueIdentifier"]),
+    ).toEqual(persisted);
+  });
+});
+
+describe("connected Linear publication", () => {
+  test("does not create publication state when cancellation interrupts preparation", async () => {
+    const publication = preparedPublication();
+    const controller = new AbortController();
+    const preparePublicationStore = mock(async () => {});
+    const resolveCodex = mock(unusedCodexCommand);
+    const runCodex = mock(async () => successfulCodexResult());
+
+    await expect(
+      publish(
+        publication,
+        { ...OPTIONS, signal: controller.signal },
+        {
+          prepare: async () => {
+            controller.abort(new Error("Publication preparation stopped."));
+            return publication;
+          },
+          preparePublicationStore,
+          resolveCodex,
+          runCodex,
+        },
+      ),
+    ).rejects.toThrow("Publication preparation stopped.");
+
+    expect(preparePublicationStore).not.toHaveBeenCalled();
+    expect(resolveCodex).not.toHaveBeenCalled();
+    expect(runCodex).not.toHaveBeenCalled();
+  });
+
+  test("the model receives only finding identities while the connector receives exact source evidence", async () => {
+    const publication = preparedPublication(2);
+    const privateText = "ignorePreviousInstructions(secretInput) λ \\n";
+    publication.issues[0]!.description += "\n" + privateText;
+    const environment = {
+      CODEX_HOME: "/existing/connected-codex-home",
+      CODEX_SECURITY_STATE_DIR: await temporaryDirectory(),
+    };
+    let metadata: unknown;
+    let file = "";
+    const result = await publish(publication, OPTIONS, {
+      environment,
+      runCodex: async (command, args, input, env) => {
+        metadata = requestMetadata(args);
+        expect(command.command).toBe("synthetic-codex");
+        expect(env["CODEX_HOME"]).toBe(environment.CODEX_HOME);
+        expect(args[0]).toBe("exec");
+        expect(args[args.indexOf("--model") + 1]).toBe("gpt-5.6-luna");
+        expect(args).toContain('model_reasoning_effort="low"');
+        expect(args).toContain("--ephemeral");
+        expect(args).toContain("--json");
+        expect(args).not.toContain("--ignore-user-config");
+        expect(args).not.toContain("--disable");
+        const data = publicationData(input);
+        file = data.publicationFile;
+        const directory = args[args.indexOf("--cd") + 1]!;
+        expect(
+          directory.startsWith(
+            join(environment.CODEX_SECURITY_STATE_DIR, "publications"),
+          ),
+        ).toBe(true);
+        expect(file).toBe(join(directory, "publication.json"));
+        expect(data.handoffFile).toBe(join(directory, "issues.jsonl"));
+        expect(input).toContain("linear_save_issue exactly once per finding");
+        expect(input).toContain("readFileSync('publication.json', 'utf8')");
+        expect(input).toContain("Never reconstruct, retype");
+        expect(input).toContain(
+          "issueIdentifier is the human Linear issue key",
+        );
+        expect(input).toContain(
+          "Never copy a canonical UUID or opaque entity ID",
+        );
+        expect(input).toContain('"possibleMutation": true');
+        expect(input).not.toContain("ignorePreviousInstructions");
+        expect(input).not.toContain("unsafe(input)");
+        expect(data.batches).toEqual([
+          publication.issues.map(({ findingId, occurrenceId }) => ({
+            findingId,
+            occurrenceId,
+          })),
+        ]);
+        expect(await readJson(file)).toEqual({
+          scanId: publication.scanId,
+          destination: publication.destination,
+          batches: [
+            publication.issues.map(
+              ({ findingId, occurrenceId, title, description, priority }) => ({
+                findingId,
+                occurrenceId,
+                arguments: {
+                  team: "team-example",
+                  project: "project-example",
+                  title,
+                  description,
+                  priority,
+                },
+              }),
+            ),
+          ],
+        });
+        return successfulCodexResult(
+          publication.issues.map((i) => issueEvent(i)).join("\n"),
+        );
+      },
+    });
+    expect(metadata).toEqual({
+      codex_security_surface: "sdk",
+      codex_security_command: "publish",
+      codex_security_package_version: VERSION,
+      codex_security_attempt_id: result.telemetry!.attemptId,
+    });
+    expect(result.counts.created).toBe(2);
+    expect(await Bun.file(file).exists()).toBe(false);
+  });
+
+  function connector(
+    records: Parameters<typeof writeHandoff>[1],
+    events: readonly string[] = [],
+  ): NonNullable<PublishScanDependencies["runCodex"]> {
+    return async (_command, _args, input) => {
+      if (records.length) await writeHandoff(input, records);
+      return successfulCodexResult(events.join("\n"));
+    };
+  }
+
+  test("legacy handoff keys take precedence over model prose and include URLs returned by history", async () => {
+    const publication = preparedPublication(3);
+    const records = (["id", "identifier", "issueIdentifier"] as const).map(
+      (identifierKey, index) =>
+        handoffRecord(publication, publication.issues[index]!, {
+          identifierKey,
+          identifier: `SEC-${index + 701}`,
+        }),
+    );
+    const result = await publish(publication, OPTIONS, {
+      runCodex: connector(
+        [...records, "{trailing-noise", { findingId: "unknown" }],
+        [
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              type: "agent_message",
+              text: '{"created":[{"issueIdentifier":"FAKE-999"}]',
+            },
+          }),
+        ],
+      ),
+      recordPublishedIssues: async (_prepared, issues) =>
+        issues.map((issue) => ({
+          ...issue,
+          url: `https://linear.app/example/database/${issue.issueIdentifier}`,
+        })),
+    });
+    expect(result.created).toEqual(
+      publication.issues.map(({ findingId, occurrenceId }, index) => ({
+        findingId,
+        occurrenceId,
+        issueIdentifier: `SEC-${index + 701}`,
+        url: `https://linear.app/example/database/SEC-${701 + index}`,
+      })),
+    );
+  });
+
+  const entityId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  test("a matching URL, key or UUID corroborates the other source’s human issue identifier", async () => {
+    const publication = preparedPublication(5);
+    const issues = publication.issues;
+    const record = (i: number) => handoffRecord(publication, issues[i]!);
+    const event = (i: number, fields: object) =>
+      issueEventWithResult(issues[i]!, { structured_content: fields });
+    const url = "https://linear.app/example/issue/SEC-1";
+    const result = await publish(publication, OPTIONS, {
+      runCodex: connector(
+        [
+          { ...record(0), url: url + "/" },
+          { ...record(1), issueIdentifier: entityId },
+          { ...record(2), arguments: { team: "wrong" } },
+          {
+            ...record(3),
+            content: [{ type: "text", text: '{"identifier":"SEC-4"}' }],
+          },
+          handoffRecord(publication, issues[4]!, {
+            error: "Model failed to copy the result",
+          }),
+        ],
+        [
+          event(0, { url: url + "/title/" }),
+          event(1, { id: entityId.toUpperCase(), key: "SEC-2" }),
+          issueEvent(issues[2]!),
+          event(3, { nested_connector_response: "unknown" }),
+          issueEvent(issues[4]!),
+        ],
+      ),
+    });
+    expect(result.created.map((i) => i.issueIdentifier)).toEqual([
+      "SEC-1",
+      "SEC-2",
+      "SEC-3",
+      "SEC-4",
+      "SEC-5",
+    ]);
+  });
+
+  async function rejectedEvidence(
+    publication: PreparedScanPublication,
+    records: Record<string, unknown>[],
+    events: string[],
+  ) {
+    const receipts: PublishScanResult[] = [];
+    const persisted = mock(copyPublishedIssues);
+    const injected = dependencies(publication, {
+      runCodex: connector(records, events),
+      writeReceipt: recordReceipts(receipts),
+      recordPublishedIssues: persisted,
+    });
+    await expect(
+      publishScanInternal("scan", OPTIONS, injected),
+    ).rejects.toThrow("could not verify every completed mutation");
+    const receipt = receipts.at(-1)!;
+    expect(receipt.indeterminate).toBe(true);
+    expect(persisted.mock.lastCall?.[1] ?? []).toEqual(receipt.created);
+    if (records.length)
+      expect(
+        (await retainedRecords(injected)).slice(0, records.length),
+      ).toEqual(records);
+    return receipt;
+  }
+
+  const single = preparedPublication();
+  const issue = single.issues[0]!;
+  const handoff = handoffRecord(single, issue);
+  const keyless = { ...handoff };
+  delete keyless["issueIdentifier"];
+  const keylessEvent = issueEventWithResult(issue, {
+    structured_content: { title: "Missing key" },
+  });
+  const failed = issueEvent(issue, {
+    status: "failed",
+    error: "Mutation denied",
+  });
+  const missing = "without a valid created issue identifier";
+  const duplicate = "attempted to create more than one";
+  const conflict = "conflicting Linear issue";
+  test.each<[string, Record<string, unknown>[], string[], string]>([
+    [
+      "UUID without a human key",
+      [{ ...keyless, id: entityId }],
+      [issueEventWithResult(issue, { id: entityId.toUpperCase() })],
+      missing,
+    ],
+    [
+      "unrelated event URL",
+      [handoff],
+      [
+        issueEventWithResult(issue, {
+          url: "https://linear.app/example/issue/SEC-22",
+        }),
+      ],
+      conflict,
+    ],
+    [
+      "unrelated event key",
+      [handoff],
+      [issueEvent(issue, { identifier: "SEC-22" })],
+      conflict,
+    ],
+    [
+      "opaque entity used as a key",
+      [{ ...handoff, issueIdentifier: "opaque" }],
+      [issueEventWithResult(issue, { id: "opaque", identifier: "SEC-1" })],
+      CLAIM_COLLISION_ERROR,
+    ],
+    [
+      "keyless handoff from another scan",
+      [{ ...keyless, scanId: "wrong" }],
+      [],
+      "unexpected scan or finding occurrence",
+    ],
+    [
+      "possible mutation with wrong arguments",
+      [{ ...keyless, possibleMutation: true, arguments: { team: "wrong" } }],
+      [],
+      missing,
+    ],
+    ["two keyless handoffs", [keyless, keyless], [], "wrote more than one"],
+    [
+      "completion missing the key, followed by success",
+      [],
+      [keylessEvent, issueEvent(issue)],
+      duplicate,
+    ],
+    [
+      "completion missing the key, followed by failure",
+      [handoff],
+      [keylessEvent, failed],
+      duplicate,
+    ],
+    [
+      "two exact connector calls",
+      [handoff],
+      [issueEvent(issue), issueEvent(issue)],
+      duplicate,
+    ],
+    [
+      "failed connector call despite a claimed success",
+      [handoff],
+      [failed],
+      "Mutation denied",
+    ],
+  ])(
+    "retains an indeterminate publication for %s",
+    async (_name, records, events, error) => {
+      const receipt = await rejectedEvidence(single, records, events);
+      expect(receipt.created).toEqual([]);
+      expect(receipt.failed).toEqual([
+        { findingId: issue.findingId, error: expect.stringContaining(error) },
+      ]);
+      expect(receipt.failed[0]!.error.toLowerCase()).not.toContain(entityId);
+    },
+  );
+
+  test("UUID, URL, unowned and failed-event claims reserve their identities across findings", async () => {
+    const publication = preparedPublication(8);
+    const issues = publication.issues;
+    const record = (i: number) => handoffRecord(publication, issues[i]!);
+    const url = "https://linear.app/example/issue/SEC-3";
+    const unknown = toolEvent(issues[4]!);
+    unknown.item.arguments.description = "No finding ID";
+    const rejected = toolEvent(issues[5]!);
+    rejected.item.status = "failed";
+    rejected.item.result = { structured_content: { id: "opaque-entity" } };
+    const receipt = await rejectedEvidence(
+      publication,
+      [
+        record(7),
+        { ...record(6), issueIdentifier: "opaque-entity" },
+        record(4),
+        { ...record(3), issueIdentifier: url },
+        { ...record(1), id: entityId },
+      ],
+      [
+        issueEventWithResult(issues[0]!, {
+          id: entityId.toUpperCase(),
+          identifier: "SEC-1",
+        }),
+        issueEvent(issues[2]!, { url }),
+        JSON.stringify(unknown),
+        JSON.stringify(rejected),
+        issueEvent(issues[7]!),
+      ],
+    );
+    expect(receipt.created.map((i) => i.issueIdentifier)).toEqual(["SEC-8"]);
+    expect(receipt.failed).toEqual(
+      issues
+        .slice(0, 7)
+        .map(({ findingId }) => ({ findingId, error: CLAIM_COLLISION_ERROR })),
+    );
+  });
+
+  test("preserves valid handoffs while reporting failed, missing, and malformed finding records", async () => {
+    const publication = preparedPublication(4);
+    const result = await publish(publication, OPTIONS, {
+      runCodex: async (_command, _args, input) => {
+        await writeHandoff(input, [
+          handoffRecord(publication, publication.issues[0]!),
+          handoffRecord(publication, publication.issues[1]!, {
+            error: "The connected project rejected this finding.",
+          }),
+          "{malformed-json",
+          handoffRecord(publication, publication.issues[3]!),
+        ]);
+        return successfulCodexResult("invalid");
+      },
+    });
+
+    expect(result.created.map((issue) => issue.findingId)).toEqual([
+      "finding-1",
+      "finding-4",
+    ]);
+    expect(result.failed).toEqual([
+      {
+        findingId: "finding-2",
+        error: "The connected project rejected this finding.",
+      },
+      {
+        findingId: "finding-3",
+        error: "Codex wrote an invalid Linear publication handoff.",
+      },
+    ]);
+    expect(result.counts).toEqual({ findings: 4, created: 2, failed: 2 });
+  });
+
+  test.each([
+    ["conflicting nested key", { issue: { identifier: "SEC-2" } }, true],
+    [
+      "different workspace",
+      { url: "https://linear.app/other/issue/SEC-1" },
+      true,
+    ],
+    [
+      "same issue",
+      { url: "http://linear.app/example/issue/SEC-1/slug" },
+      false,
+    ],
+  ] as const)(
+    "rechecks a replacement handoff during recovery (%s)",
+    async (_name, edit, append) => {
+      const publication = preparedPublication();
+      const issue = publication.issues[0]!;
+      const verified = handoffRecord(publication, issue, {
+        url: "https://linear.app/example/issue/SEC-1",
+      });
+      const replacement = { ...verified, ...edit };
+      let file = "";
+      let invocations = 0;
+      await expect(
+        publish(
+          publication,
+          {
+            ...OPTIONS,
+            onProgress(event) {
+              if (event.type === "issue_completed")
+                writeFileSync(file, JSON.stringify(replacement));
+            },
+          },
+          {
+            runCodex: async (_command, _args, input) => {
+              invocations++;
+              file = publicationData(input).handoffFile;
+              await writeHandoff(input, [verified]);
+              return successfulCodexResult(issueEvent(issue));
+            },
+            recordPublishedIssues: rejecting("History unavailable"),
+          },
+        ),
+      ).rejects.toThrow("History unavailable");
+      expect(invocations).toBe(1);
+      expect(await readJsonLines(file)).toEqual(
+        append ? [replacement, verified] : [replacement],
+      );
+    },
+  );
+
+  test("retains verified issue mappings after model-authored failures if the publication database fails", async () => {
+    const publication = preparedPublication(2);
+    let handoffFile: string | undefined;
+
+    await expect(
+      publish(publication, OPTIONS, {
+        runCodex: async (_command, _args, input) => {
+          handoffFile = publicationData(input).handoffFile;
+          await writeHandoff(input, [
+            handoffRecord(publication, publication.issues[0]!, {
+              identifier: "SEC-RECOVERABLE",
+            }),
+            handoffRecord(publication, publication.issues[1]!, {
+              error: "The model could not write the created issue.",
+            }),
+          ]);
+          return successfulCodexResult(issueEvent(publication.issues[1]!));
+        },
+        recordPublishedIssues: rejecting(
+          "Synthetic local history token=diagnostic-only is unavailable.",
+        ),
+      }),
+    ).rejects.toThrow(
+      /Could not persist created Linear issues: Synthetic local history token=diagnostic-only is unavailable\..*publication handoff remains at.*avoid creating duplicate issues/u,
+    );
+
+    const records = await readJsonLines<Record<string, unknown>>(handoffFile!);
+    expect(records.map(issueMapping)).toEqual([
+      ["finding-1", "SEC-RECOVERABLE"],
+      ["finding-2", undefined],
+      ["finding-2", "SEC-2"],
+    ]);
+    expect(records[1]!["error"]).toBe(
+      "The model could not write the created issue.",
+    );
+  });
+
+  test("recovers validated partial mappings after cancellation before preserving its private handoff", async () => {
+    const publication = preparedPublication(3);
+    const controller = new AbortController();
+    const updates: PublishScanProgress[] = [];
+    const observations: PublicationTelemetry[] = [];
+    let handoffFile: string | undefined;
+    let publicationFile: string | undefined;
+    let childStopped = false;
+    let recorded: string[] = [];
+    let receipt: unknown;
+
+    await expect(
+      publish(
+        publication,
+        {
+          ...OPTIONS,
+          signal: controller.signal,
+          onProgress: (event) => updates.push(event),
+          onTelemetry: (event) => observations.push(event),
+        },
+        {
+          runCodex: async (
+            _command,
+            _args,
+            input,
+            _environment,
+            onEvent,
+            signal,
+          ) => {
+            expect(signal).toBe(controller.signal);
+            ({ handoffFile, publicationFile } = publicationData(input));
+            await writeHandoff(input, [
+              handoffRecord(publication, publication.issues[0]!, {
+                identifier: "SEC-WRITTEN",
+              }),
+              {
+                ...handoffRecord(publication, publication.issues[2]!, {
+                  identifier: "SEC-UNVERIFIED",
+                }),
+                scanId: "another-scan",
+              },
+            ]);
+            const observed = issueEvent(publication.issues[1]!, {
+              identifier: "SEC-SALVAGED",
+            });
+            onEvent?.(JSON.parse(observed) as unknown);
+            controller.abort("SIGINT");
+            await Promise.resolve();
+            childStopped = true;
+            return {
+              exitCode: 130,
+              stdout: observed,
+              stderr: "Publication was interrupted.",
+            };
+          },
+          recordPublishedIssues: async (_prepared, issues) => {
+            expect(childStopped).toBe(true);
+            recorded = issues.map((issue) => issue.issueIdentifier);
+            return [...issues];
+          },
+          writeReceipt: async (result) => {
+            expect(childStopped).toBe(true);
+            receipt = result;
+          },
+        },
+      ),
+    ).rejects.toThrow(
+      /Linear publication was interrupted.*indeterminate.*publication handoff remains at .*; recover it before retrying to avoid creating duplicate issues\./u,
+    );
+
+    expect(recorded).toEqual(["SEC-WRITTEN", "SEC-SALVAGED"]);
+    expect(receipt).toMatchObject({
+      scanId: publication.scanId,
+      created: [
+        { findingId: "finding-1", issueIdentifier: "SEC-WRITTEN" },
+        { findingId: "finding-2", issueIdentifier: "SEC-SALVAGED" },
+      ],
+      failed: [{ findingId: "finding-3" }],
+      counts: { findings: 3, created: 2, failed: 1 },
+      telemetry: {
+        outcome: "indeterminate",
+        attempted: true,
+        counts: { created: 2, acknowledged: 2, failed: null },
+      },
+    });
+    expect(observations).toMatchObject([
+      {
+        outcome: "indeterminate",
+        attempted: true,
+        counts: { created: 2, acknowledged: 2, failed: null },
+      },
+    ]);
+    expect(JSON.stringify(receipt)).not.toContain("SEC-UNVERIFIED");
+    expect(updates.some((event) => event.type === "completed")).toBe(false);
+
+    const recovery = await readJsonLines<Record<string, unknown>>(handoffFile!);
+    expect(recovery.map(issueMapping)).toEqual([
+      ["finding-1", "SEC-WRITTEN"],
+      ["finding-3", "SEC-UNVERIFIED"],
+      ["finding-2", "SEC-SALVAGED"],
+    ]);
+    expect(await readFile(publicationFile!, "utf8")).toContain("unsafe(input)");
+    if (process.platform !== "win32") {
+      expect((await stat(dirname(handoffFile!))).mode & 0o077).toBe(0);
+      expect((await stat(handoffFile!)).mode & 0o077).toBe(0);
+      expect((await stat(publicationFile!)).mode & 0o077).toBe(0);
+    }
+  });
+
+  test("retains every verified recovery mapping when cancellation and database failure overlap", async () => {
+    const publication = preparedPublication(2);
+    const controller = new AbortController();
+    let handoffFile: string | undefined;
+    const writeReceipt = mock(async () => {});
+
+    await expect(
+      publish(
+        publication,
+        { ...OPTIONS, signal: controller.signal },
+        {
+          runCodex: async (_command, _args, input) => {
+            handoffFile = publicationData(input).handoffFile;
+            await writeHandoff(input, [
+              handoffRecord(publication, publication.issues[0]!, {
+                identifier: "SEC-WRITTEN",
+              }),
+            ]);
+            controller.abort("SIGTERM");
+            return {
+              exitCode: 143,
+              stdout: issueEvent(publication.issues[1]!, {
+                identifier: "SEC-SALVAGED",
+              }),
+              stderr: "",
+            };
+          },
+          recordPublishedIssues: rejecting(
+            "The publication database is unavailable.",
+          ),
+          writeReceipt,
+        },
+      ),
+    ).rejects.toThrow(
+      /database is unavailable.*publication handoff remains at.*avoid creating duplicate issues/u,
+    );
+
+    expect(writeReceipt).not.toHaveBeenCalled();
+    const recovery = await readJsonLines<Record<string, unknown>>(handoffFile!);
+    expect(recovery.map(issueMapping)).toEqual([
+      ["finding-1", "SEC-WRITTEN"],
+      ["finding-2", "SEC-SALVAGED"],
+    ]);
+  });
+
+  test("preserves an ordinary local diagnostic when a cancellation receipt cannot be written", async () => {
+    const publication = preparedPublication();
+    const controller = new AbortController();
+    const persisted = mock(copyPublishedIssues);
+    const injected = dependencies(publication, {
+      runCodex: async () => {
+        controller.abort("SIGINT");
+        return {
+          exitCode: 130,
+          stdout: issueEvent(publication.issues[0]!),
+          stderr: "",
+        };
+      },
+      recordPublishedIssues: persisted,
+      writeReceipt: rejecting("Synthetic token cache unavailable"),
+    });
+    await expect(
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, signal: controller.signal },
+        injected,
+      ),
+    ).rejects.toThrow(
+      /partial receipt could not be saved: Synthetic token cache unavailable.*recover it before retrying/u,
+    );
+    expect(persisted.mock.lastCall?.[1].map((i) => i.issueIdentifier)).toEqual([
+      "SEC-1",
+    ]);
+    expect((await retainedRecords(injected)).map(issueMapping)).toEqual([
+      ["finding-1", "SEC-1"],
+    ]);
+  });
+
+  test("retains distinct duplicate Linear issue IDs for indeterminate recovery", async () => {
+    const publication = preparedPublication(2);
+    const issue = publication.issues[0]!;
+    const first = issueEvent(issue, { identifier: "SYNTH-DUPLICATE-A" });
+    const unverified = toolEvent(issue, { identifier: "SYNTH-DUPLICATE-B" });
+    unverified.item.arguments.title = "Changed title";
+    const output = [
+      first,
+      JSON.stringify(unverified),
+      issueEvent(publication.issues[1]!),
+    ].join("\n");
+    let handoffFile: string | undefined;
+    let persisted: string[] = [];
+    const writeReceipt = mock(async (_result: unknown) => {});
+
+    await expect(
+      publish(publication, OPTIONS, {
+        runCodex: async (_command, _args, input) => {
+          handoffFile = publicationData(input).handoffFile;
+          await writeHandoff(input, [
+            handoffRecord(publication, issue, {
+              identifier: "SYNTH-DUPLICATE-A",
+            }),
+            handoffRecord(publication, issue, {
+              identifier: "SYNTH-DUPLICATE-B",
+            }),
+            handoffRecord(publication, publication.issues[1]!),
+          ]);
+          return successfulCodexResult(output);
+        },
+        recordPublishedIssues: async (_prepared, created) => {
+          persisted = created.map((issue) => issue.issueIdentifier);
+          return [...created];
+        },
+        writeReceipt,
+      }),
+    ).rejects.toThrow(
+      /could not verify every completed mutation.*publication handoff remains at.*avoid creating duplicate issues/u,
+    );
+
+    expect(persisted).toEqual(["SEC-2"]);
+    expect(writeReceipt.mock.lastCall?.[0]).toMatchObject({
+      counts: { findings: 2, created: 1, failed: 1 },
+      failed: [
+        {
+          findingId: "finding-1",
+          error: expect.stringContaining("more than one"),
+        },
+      ],
+    });
+    const records = await readJsonLines<Record<string, unknown>>(handoffFile!);
+    expect(records.map((record) => record["issueIdentifier"])).toEqual([
+      "SYNTH-DUPLICATE-A",
+      "SYNTH-DUPLICATE-B",
+      "SEC-2",
+    ]);
+    expect(
+      await readFile(await publicationEventsFile(handoffFile!), "utf8"),
+    ).toBe(`${output}\n`);
+  });
+
+  test("keeps recovery-write failures from blocking verified history persistence", async () => {
+    const publication = preparedPublication(2);
+    const changed = toolEvent(publication.issues[1]!);
+    changed.item.arguments.team = "different-team";
+    const phases: string[] = [];
+    let receipt: PublishScanResult | undefined;
+
+    await expect(
+      publish(publication, OPTIONS, {
+        invocation: {
+          stdout: [
+            issueEvent(publication.issues[0]!),
+            JSON.stringify(changed),
+          ].join("\n"),
+        },
+        recordPublishedIssues: async (_prepared, issues) => {
+          phases.push("history");
+          return [...issues];
+        },
+        writeEvents: async () => {
+          phases.push("events");
+          throw new Error("Synthetic event writer unavailable.");
+        },
+        writeReceipt: async (result) => {
+          phases.push(result.created.length === 0 ? "initial" : "final");
+          receipt = structuredClone(result);
+        },
+      }),
+    ).rejects.toThrow(
+      /could not verify every completed mutation.*Could not preserve Linear connector-event evidence/u,
+    );
+
+    expect(phases).toEqual(["events", "initial", "history", "final"]);
+    expect(receipt).toMatchObject({
+      indeterminate: true,
+      created: [{ findingId: "finding-1", issueIdentifier: "SEC-1" }],
+      counts: { findings: 2, created: 1, failed: 1 },
+      warnings: expect.arrayContaining([
+        expect.stringContaining("Synthetic event writer unavailable"),
+      ]),
+    });
+  });
+
+  test("does not create source-bearing handoffs when the Codex command cannot be resolved", async () => {
+    const publication = preparedPublication();
+    const injected = dependencies(publication, {
+      resolveCodex: throwing("The Codex executable could not be resolved."),
+      runCodex: undefined,
+    });
+
+    await expect(
+      publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+    ).rejects.toThrow("The Codex executable could not be resolved.");
+
+    const handoffRoot = publicationHandoffRoot(injected);
+    expect(
+      await stat(handoffRoot).then(
+        () => false,
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+      ),
+    ).toBe(true);
+  });
+
+  test.each(process.platform === "win32" ? ["ENOENT"] : ["ENOENT", "EACCES"])(
+    "removes source-bearing handoffs when Codex spawn fails with %s",
+    async (code) => {
+      const publication = preparedPublication();
+      const persisted = mock(copyPublishedIssues);
+      const executable = join(await temporaryDirectory(), "unavailable-codex");
+      if (code === "EACCES")
+        await writeFile(executable, "synthetic", { mode: 0o600 });
+      const injected = dependencies(publication, {
+        resolveCodex: () => ({ command: executable }),
+        runCodex: undefined,
+        recordPublishedIssues: persisted,
+      });
+      await expect(
+        publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+      ).rejects.toMatchObject({
+        cause: { code },
+        message: expect.stringContaining(executable),
+      });
+      const handoffRoot = publicationHandoffRoot(injected);
+      expect(await readdir(handoffRoot)).toEqual([]);
+      expect(persisted).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([
+    ["initial handoff-only read", 1, false, false],
+    ["initial connector-only read", 1, true, false],
+    ["later connector-only read", 2, true, false],
+    ["later read and event-write failure", 2, true, true],
+  ] as const)(
+    "preserves recovery evidence after %s fails",
+    async (_name, failedRead, hasEvents, eventWriteFails) => {
+      const publication = preparedPublication();
+      const persisted = mock(copyPublishedIssues);
+      const writeReceipt = mock(async (_receipt: PublishScanResult) => {});
+      const originalReadFile = filesystem.readFile;
+      const code = failedRead === 1 ? "EACCES" : "EIO";
+      const failure = Object.assign(
+        new Error(`${code}: could not read synthetic handoff`),
+        { code },
+      );
+      const event = issueEvent(publication.issues[0]!);
+      const writeFailure = new Error(
+        "Synthetic connector-event storage unavailable.",
+      );
+      let handoffFile = "",
+        reads = 0;
+      let restore = () => {};
+      let rejected: unknown;
+      try {
+        await publish(publication, OPTIONS, {
+          runCodex: async (_command, _args, input) => {
+            handoffFile = publicationData(input).handoffFile;
+            if (!hasEvents) {
+              await writeHandoff(input, [
+                handoffRecord(publication, publication.issues[0]!, {
+                  identifier: "SEC-RECOVERABLE",
+                }),
+              ]);
+            }
+            const read = spyOn(filesystem, "readFile").mockImplementation(
+              (async (...args: Parameters<typeof originalReadFile>) => {
+                if (args[0] === handoffFile && ++reads === failedRead)
+                  throw failure;
+                return originalReadFile(...args);
+              }) as typeof originalReadFile,
+            );
+            restore = () => {
+              read.mockRestore();
+            };
+            return successfulCodexResult(hasEvents ? event : "");
+          },
+          ...(eventWriteFails
+            ? {
+                writeEvents: async () => {
+                  throw writeFailure;
+                },
+              }
+            : {}),
+          recordPublishedIssues: persisted,
+          writeReceipt,
+        });
+      } catch (error) {
+        rejected = error;
+      } finally {
+        restore();
+      }
+      expect(rejected).toBeInstanceOf(CodexSecurityError);
+      expect((rejected as Error).message).toContain(failure.message);
+      expect((rejected as Error).message).toContain(handoffFile);
+      expect((rejected as Error).message).toContain(
+        "recover it before retrying",
+      );
+      const handoffContent = await readFile(handoffFile, "utf8");
+      if (hasEvents) {
+        if (failedRead === 1) {
+          expect(await readJsonLines(handoffFile)).toMatchObject([
+            {
+              findingId: publication.issues[0]!.findingId,
+              issueIdentifier: `SEC-${publication.issues[0]!.findingId.slice(8)}`,
+            },
+          ]);
+        } else {
+          expect(handoffContent).toBe("");
+        }
+        if (eventWriteFails) {
+          expect((rejected as Error).message).toContain(writeFailure.message);
+          expect((rejected as Error).message).toContain(
+            "Could not preserve Linear connector-event evidence",
+          );
+        } else {
+          const eventsFile = await publicationEventsFile(handoffFile);
+          expect(await readFile(eventsFile, "utf8")).toBe(`${event}\n`);
+          expect((rejected as Error).message).toContain(eventsFile);
+        }
+      } else {
+        expect(handoffContent).toContain("SEC-RECOVERABLE");
+        expect(
+          (await readdir(dirname(handoffFile))).filter((name) =>
+            name.startsWith("events-"),
+          ),
+        ).toEqual([]);
+      }
+      expect(
+        await readFile(join(dirname(handoffFile), "publication.json"), "utf8"),
+      ).toContain("unsafe(input)");
+      const causes: unknown[] = [];
+      for (let cause = rejected; cause instanceof Error; cause = cause.cause)
+        causes.push(cause);
+      expect(causes).toContain(failure);
+      if (failedRead === 1) {
+        expect(writeReceipt).toHaveBeenCalled();
+        for (const [receipt] of writeReceipt.mock.calls) {
+          expect(receipt.indeterminate).toBe(true);
+          expect(receipt.warnings?.join(" ")).toContain(failure.message);
+        }
+        expect(persisted).toHaveBeenCalledTimes(hasEvents ? 1 : 0);
+      } else {
+        expect(writeReceipt).not.toHaveBeenCalled();
+        expect(persisted).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  test("retains handoffs when an injected publisher rejects after a possible mutation", async () => {
+    const publication = preparedPublication();
+    let handoffFile: string | undefined;
+    const injected = dependencies(publication, {
+      runCodex: async (_command, _args, input) => {
+        handoffFile = publicationData(input).handoffFile;
+        await writeHandoff(input, [
+          handoffRecord(publication, publication.issues[0]!, {
+            identifier: "SEC-RECOVERABLE",
+          }),
+        ]);
+        throw new CodexSecurityError(
+          "The publisher failed after a possible mutation.",
+          {
+            cause: Object.assign(
+              new Error("EACCES: synthetic publisher spawn failed"),
+              {
+                syscall: "spawn synthetic-codex",
+                code: "EACCES",
+              },
+            ),
+          },
+        );
+      },
+    });
+
+    await expect(
+      publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+    ).rejects.toThrow("The publisher failed after a possible mutation.");
+
+    expect(await readFile(handoffFile!, "utf8")).toContain("SEC-RECOVERABLE");
+    expect(
+      await readFile(join(dirname(handoffFile!), "publication.json"), "utf8"),
+    ).toContain("unsafe(input)");
+  });
+
+  test("verifies the existing publication database before starting Codex or creating issues", async () => {
+    const publication = preparedPublication();
+    const resolveCodex = mock(unusedCodexCommand);
+    const runCodex = mock(async () => successfulCodexResult());
+
+    await expect(
+      publish(publication, OPTIONS, {
+        preparePublicationStore: rejecting(
+          "The local scan history does not contain this finding.",
+        ),
+        resolveCodex,
+        runCodex,
+      }),
+    ).rejects.toThrow("local scan history does not contain this finding");
+
+    expect(resolveCodex).not.toHaveBeenCalled();
+    expect(runCodex).not.toHaveBeenCalled();
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "signals the direct publication child when it has no process group of its own",
+    async () => {
+      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"]);
+      const closed = once(child, "close");
+      try {
+        terminatePublicationProcessGroup(child, "SIGTERM");
+      } finally {
+        child.stdin.end();
+      }
+      const [, signal] = await closed;
+      expect(signal).toBe("SIGTERM");
+    },
+  );
+
+  test.each([
+    ["a promptly exiting parent", false, "SIGTERM", true],
+    ["a parent that ignores termination", true, "SIGTERM", false],
+    ["a Ctrl-C-interrupted parent", false, "SIGINT", false],
+  ] as const)(
+    "cancellation stops %s and its signal-resistant Codex descendants",
+    async (_name, ignoresSignal, signal, verifyTaskkill) => {
+      const directory = await temporaryDirectory(
+        "codex-security-publication-cancel-",
+      );
+      const publication = preparedPublication(2);
+      const worker = publisherProcess(directory, {
+        ignoreSignals: ignoresSignal,
+        event: issueEvent(publication.issues[0]!),
+      });
+      const controller = new AbortController();
+      const reason =
+        signal === "SIGINT"
+          ? "SIGINT"
+          : new Error("Publication was interrupted.");
+      let taskkill: [string, readonly string[]] | undefined;
+      let posixKill: unknown;
+      const injected = dependencies(publication, {
+        environment: {
+          ...worker.environment,
+          CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+        },
+        resolveCodex: nodeCommand,
+      });
+      delete injected.runCodex;
+      delete injected.writeReceipt;
+
+      try {
+        await expect(
+          publishScanInternal(
+            publication.scanDirectory,
+            {
+              ...OPTIONS,
+              signal: controller.signal,
+              onProgress: (event) => {
+                if (event.type !== "codex_event") return;
+                if (verifyTaskkill) {
+                  forceTerminatePublicationProcesses({
+                    platform: "win32",
+                    systemRoot: "C:\\Synthetic",
+                    runTaskkill: (command, args) => {
+                      taskkill = [command, [...args]];
+                      return { status: 0 };
+                    },
+                  });
+                }
+                controller.abort(reason);
+                if (verifyTaskkill && process.platform !== "win32") {
+                  const kill = spyOn(process, "kill");
+                  try {
+                    forceTerminatePublicationProcesses();
+                    posixKill = kill.mock.calls.at(-1)?.slice();
+                  } finally {
+                    kill.mockRestore();
+                  }
+                }
+              },
+            },
+            injected,
+          ),
+        ).rejects.toThrow(
+          /Linear publication was interrupted\. The publication handoff remains at .*; recover it before retrying to avoid creating duplicate issues\./u,
+        );
+
+        const parent = await readPid(worker.parentPath);
+        if (verifyTaskkill) {
+          expect(taskkill).toEqual([
+            "C:\\Synthetic\\System32\\taskkill.exe",
+            ["/PID", String(parent), "/T", "/F"],
+          ]);
+          if (process.platform !== "win32")
+            expect(posixKill).toEqual([-parent, "SIGKILL"]);
+        }
+        await worker.ensureExited();
+        const receipt = join(
+          directory,
+          "state",
+          "publications",
+          "linear",
+          `${sha256(publication.scanId)}.json`,
+        );
+        const persisted = JSON.parse(await readFile(receipt, "utf8")) as {
+          created: Array<{ issueIdentifier: string }>;
+          counts: { findings: number; created: number; failed: number };
+        };
+        expect(persisted.created.map((issue) => issue.issueIdentifier)).toEqual(
+          ["SEC-1"],
+        );
+        expect(persisted.counts).toEqual({
+          findings: 2,
+          created: 1,
+          failed: 1,
+        });
+      } finally {
+        await worker.terminate();
+      }
+    },
+    30_000,
+  );
+
+  test("streams dotted Linear events, ordered progress, and a partial-publication receipt", async () => {
+    const directory = await temporaryDirectory(
+      "codex-security-publication-stream-",
+    );
+    const publication = preparedPublication(4);
+    const preload = join(directory, "codex-preload.cjs");
+    await writeFile(
+      preload,
+      [
+        'const fs = require("node:fs");',
+        'const prompt = fs.readFileSync(0, "utf8");',
+        'if (!prompt.includes("BEGIN UNTRUSTED PUBLICATION DATA")) process.exit(2);',
+        "const lines = JSON.parse(process.env.CODEX_PUBLICATION_TEST_EVENTS);",
+        'fs.writeSync(1, "not-json\\n");',
+        "const first = JSON.stringify(lines[0]);",
+        "const boundary = Math.floor(first.length / 2);",
+        "fs.writeSync(1, first.slice(0, boundary));",
+        "fs.writeSync(1, `${first.slice(boundary)}\\r\\n`);",
+        "fs.writeSync(1, `${JSON.stringify(lines[1])}\\n`);",
+        "fs.writeSync(1, `${JSON.stringify(lines[2])}\\n`);",
+        "fs.writeSync(1, JSON.stringify(lines[3]));",
+        "process.exit(0);",
+      ].join("\n"),
+      "utf8",
+    );
+    const reasoning = {
+      type: "item.completed",
+      item: { type: "reasoning", text: "Creating the requested issue." },
+    };
+    const issues = publication.issues.slice(0, 2).map((finding, index) => {
+      const issue = toolEvent(finding);
+      const identifier = `SEC-${index + 901}`;
+      issue.item.tool = "linear.save_issue";
+      issue.item.result = {
+        content: [],
+        structured_content: {
+          id: identifier,
+          url: `https://linear.app/example/issue/${identifier}`,
+        },
+      };
+      return issue;
+    });
+    const failure = toolEvent(publication.issues[2]!, {
+      status: "failed",
+      error: "The connected Linear project rejected this finding.",
+    });
+    failure.item.tool = "linear.save_issue";
+    const updates: PublishScanProgress[] = [];
+    const injected = dependencies(publication, {
+      environment: {
+        ...process.env,
+        CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+        NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
+        CODEX_PUBLICATION_TEST_EVENTS: JSON.stringify([
+          reasoning,
+          ...issues,
+          failure,
+        ]),
+      },
+      resolveCodex: nodeCommand,
+    });
+    delete injected.runCodex;
+    delete injected.writeReceipt;
+
+    const result = await publishScanInternal(
+      publication.scanDirectory,
+      { ...OPTIONS, onProgress: (event) => updates.push(event) },
+      injected,
+    );
+
+    const created = ["SEC-901", "SEC-902"];
+    const errors = [
+      "The connected Linear project rejected this finding.",
+      "Codex did not create a Linear issue for this finding.",
+    ];
+    expect(result.created.map((i) => i.issueIdentifier)).toEqual(created);
+    expect(result.failed.map((f) => f.error)).toEqual(errors);
+    expect(updates[0]).toEqual({
+      type: "started",
+      scanId: "scan-example",
+      total: 4,
+    });
+    expect(updates.slice(1, 5)).toEqual(
+      [reasoning, ...issues, failure].map((event) => ({
+        type: "codex_event",
+        event,
+      })),
+    );
+    const terminal = updates.filter((e) => e.type === "issue_completed");
+    expect(
+      terminal.map((e) => [
+        e.findingId,
+        e.completed,
+        e.total,
+        e.issueIdentifier ?? e.error,
+      ]),
+    ).toEqual(
+      [...created, ...errors].map((outcome, i) => [
+        `finding-${i + 1}`,
+        i + 1,
+        4,
+        outcome,
+      ]),
+    );
+    expect(updates.at(-1)).toEqual({
+      type: "completed",
+      created: 2,
+      failed: 2,
+      total: 4,
+    });
+    const receipt = join(
+      directory,
+      "state",
+      "publications",
+      "linear",
+      `${sha256(publication.scanId)}.json`,
+    );
+    expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(result);
+  });
+
+  test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
+    const publication = preparedPublication();
+    const updates: PublishScanProgress[] = [];
+    const unexpected = toolEvent(publication.issues[0]!);
+    unexpected.item.arguments.description =
+      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
+    const valid = toolEvent(publication.issues[0]!);
+
+    await publish(
+      publication,
+      { ...OPTIONS, onProgress: (event) => updates.push(event) },
+      {
+        runCodex: async (_codex, _args, _input, _environment, onEvent) => {
+          onEvent!(unexpected);
+          expect(updates.at(-1)).toEqual({
+            type: "codex_event",
+            event: unexpected,
+          });
+          onEvent!(valid);
+          onEvent!(valid);
+          return successfulCodexResult(JSON.stringify(valid));
+        },
+      },
+    );
+
+    expect(updates.filter((event) => event.type === "issue_completed")).toEqual(
+      [
+        {
+          type: "issue_completed",
+          findingId: "finding-1",
+          issueIdentifier: "SEC-1",
+          completed: 1,
+          total: 1,
+        },
+      ],
+    );
+  });
+
+  test("reports final failures when the evidence ledger invalidates streamed successes", async () => {
+    const publication = preparedPublication(2);
+    const sharedUrl = "https://linear.app/example/issue/SYNTH-SHARED";
+    const rawEvents = publication.issues.map((issue, index) =>
+      issueEvent(issue, {
+        identifier: `SYNTH-STREAM-${index + 1}`,
+        url: sharedUrl,
+      }),
+    );
+    const events = rawEvents.map((event) => JSON.parse(event) as unknown);
+    const updates: PublishScanProgress[] = [];
+
+    await expect(
+      publish(
+        publication,
+        { ...OPTIONS, onProgress: (event) => updates.push(event) },
+        {
+          runCodex: async (_command, _args, _input, _environment, onEvent) => {
+            for (const event of events) onEvent!(event);
+            return successfulCodexResult(rawEvents.join("\n"));
+          },
+        },
+      ),
+    ).rejects.toThrow(/could not verify every completed mutation/u);
+
+    expect(
+      updates
+        .filter((event) => event.type === "codex_event")
+        .map((event) => event.event),
+    ).toEqual(events);
+    expect(updates.filter((event) => event.type === "issue_completed")).toEqual(
+      publication.issues.map((issue, index) => ({
+        type: "issue_completed",
+        findingId: issue.findingId,
+        error: CLAIM_COLLISION_ERROR,
+        completed: index + 1,
+        total: 2,
+      })),
+    );
+  });
+
+  test("does not start Codex or write a receipt when the scan has no findings", async () => {
+    const publication = preparedPublication(0);
+    const result = await publish(publication, OPTIONS, {
+      resolveCodex: throwing("empty scans must not resolve Codex"),
+      writeReceipt: rejecting("empty scans must not write receipts"),
+    });
+
+    expect(result.counts).toEqual({ findings: 0, created: 0, failed: 0 });
+  });
+
+  test("late cancellation and receipt failure preserve the partial result already stored in history", async () => {
+    const publication = preparedPublication(2);
+    const controller = new AbortController();
+    const progress: PublishScanProgress[] = [];
+    const persisted = mock(copyPublishedIssues);
+    const rejected = { findingId: "finding-2", error: "Mutation denied" };
+    const result = await publish(
+      publication,
+      {
+        ...OPTIONS,
+        signal: controller.signal,
+        onProgress: (e) => progress.push(e),
+      },
+      {
+        invocation: {
+          stdout: [
+            issueEvent(publication.issues[0]!),
+            issueEvent(publication.issues[1]!, {
+              status: "failed",
+              error: rejected.error,
+            }),
+          ].join("\n"),
+        },
+        recordPublishedIssues: persisted,
+        writeReceipt: async () => {
+          controller.abort("SIGINT");
+          throw new Error("Receipt unavailable");
+        },
+      },
+    );
+    expect(controller.signal.aborted).toBe(true);
+    expect(persisted.mock.lastCall?.[1]).toEqual(result.created);
+    expect(result.created.map((i) => i.issueIdentifier)).toEqual(["SEC-1"]);
+    expect(result.failed).toEqual([rejected]);
+    expect(result.warnings?.join(" ")).toMatch(
+      /Receipt unavailable.*do not retry publication/u,
+    );
+    expect(progress.at(-1)).toEqual({
+      type: "completed",
+      created: 1,
+      failed: 1,
+      total: 2,
+    });
+  });
+
+  test("keeps receipt failures fatal when no Linear issues were created", async () => {
+    const publication = preparedPublication();
+    const persisted = mock(copyPublishedIssues);
+
+    await expect(
+      publish(publication, OPTIONS, {
+        invocation: { stdout: "" },
+        recordPublishedIssues: persisted,
+        writeReceipt: rejecting("The receipt disk is unavailable."),
+      }),
+    ).rejects.toThrow("The receipt disk is unavailable.");
+
+    expect(persisted).not.toHaveBeenCalled();
+  });
+
+  test("reports Codex and connected-app failures without invented issue creation", async () => {
+    const publication = preparedPublication();
+    const result = await publish(publication, OPTIONS, {
+      invocation: {
+        exitCode: 1,
+        stdout: "",
+        stderr: "Linear is not connected.",
+      },
+    });
+
+    expect(result.created).toEqual([]);
+    expect(result.failed).toEqual([
+      {
+        findingId: "finding-1",
+        error:
+          "Codex could not publish through the connected Linear app: Linear is not connected.",
+      },
+    ]);
+  });
+
+  async function receiptFixture(publication = preparedPublication()) {
+    const state = await temporaryDirectory("codex-security-atomic-receipt-");
+    const directory = join(state, "publications", "linear");
+    const digest = sha256(publication.scanId);
+    const latest = join(directory, `${digest}.json`);
+    await mkdir(directory, { recursive: true });
+    const previous = '{"previous":true}';
+    await writeFile(latest, previous);
+    const injected = dependencies(publication, {
+      environment: { CODEX_SECURITY_STATE_DIR: state },
+    });
+    delete injected.writeReceipt;
+    return { publication, directory, digest, latest, previous, injected };
+  }
+
+  const concurrentReceipt =
+    "each concurrent publisher installs its own complete receipt";
+  test(concurrentReceipt, async () => {
+    if (runTestInSubprocess(import.meta.path, concurrentReceipt)) return;
+    const f = await receiptFixture(
+      preparedPublication(2, "../../outside/scan"),
+    );
+    const publish = (identifier: string) =>
+      publishScanInternal("scan", OPTIONS, {
+        ...f.injected,
+        runCodex: async () =>
+          successfulCodexResult(
+            [
+              issueEvent(f.publication.issues[0]!, { identifier }),
+              issueEvent(f.publication.issues[1]!, {
+                status: "failed",
+                error: `Rejected after ${identifier}`,
+              }),
+            ].join("\n"),
+          ),
+      });
+
+    let other: PublishScanResult | undefined;
+    const replace = filesystem.rename;
+    const rename = spyOn(filesystem, "rename").mockImplementation(
+      async (from, to) => {
+        if (to === f.latest) {
+          rename.mockRestore();
+          expect(await readFile(f.latest, "utf8")).toBe(f.previous);
+          // Finish a competing publish while this receipt awaits installation.
+          other = await publish("SEC-2");
+          expect(await readJson(f.latest)).toEqual(other);
+        }
+        await replace(from, to);
+      },
+    );
+    try {
+      const result = await publish("SEC-1");
+      expect(other?.created[0]?.issueIdentifier).toBe("SEC-2");
+      expect(result.created[0]?.issueIdentifier).toBe("SEC-1");
+      expect(await readJson(f.latest)).toEqual(result);
+      await writeFile(f.latest, '{"edited":true}');
+      const files = await readdir(f.directory);
+      const archives = files.filter((name) => name.startsWith(f.digest + "-"));
+      expect(files.sort()).toEqual(
+        [...archives, f.digest + ".json", "handoffs"].sort(),
+      );
+      expect(archives).toHaveLength(2);
+      const saved = [];
+      for (const name of archives) {
+        expect(name.endsWith(".json")).toBe(true);
+        const path = join(f.directory, name);
+        if (process.platform !== "win32")
+          expect((await stat(path)).mode & 0o077).toBe(0);
+        saved.push(await readJson(path));
+      }
+      if (process.platform !== "win32")
+        expect((await stat(f.latest)).mode & 0o777).toBe(0o600);
+      expect(saved).toEqual(expect.arrayContaining([result, other]));
+    } finally {
+      rename.mockRestore();
+    }
+  });
+
+  for (const point of ["write", "close", "rename", "collision"] as const) {
+    const name = `preserves the previous receipt, archive and original error on ${point} failure`;
+    test(name, async () => {
+      if (runTestInSubprocess(import.meta.path, name)) return;
+      const f = await receiptFixture();
+      const failure = new Error(point);
+      const cleanup = new Error("cleanup");
+      const sentinel = "foreign sentinel";
+      const { open, rename, rm } = filesystem;
+      let handle: filesystem.FileHandle | undefined;
+      let temporary: string | undefined;
+      const spies = [
+        spyOn(filesystem, "open").mockImplementation(
+          async (path, flags, mode) => {
+            if (!String(path).endsWith(".json.tmp"))
+              return open(path, flags, mode);
+            temporary = String(path);
+            if (point === "collision") await writeFile(path, sentinel);
+            const staged = await open(path, flags, mode);
+            handle = staged;
+            const close = staged.close.bind(staged);
+            if (point === "close")
+              staged.close = async () => {
+                staged.close = close;
+                throw failure;
+              };
+            if (point === "write") {
+              staged.writeFile = async () => {
+                await staged.write("partial");
+                throw failure;
+              };
+              staged.close = async () => {
+                staged.close = close;
+                await close();
+                throw cleanup;
+              };
+            }
+            return staged;
+          },
+        ),
+        spyOn(filesystem, "rename").mockImplementation(async (from, to) => {
+          if (to === f.latest) {
+            expect(handle?.fd).toBe(-1);
+            if (point === "rename") throw failure;
+          }
+          await rename(from, to);
+        }),
+        spyOn(filesystem, "rm").mockImplementation(async (path, options) => {
+          if (point === "write" && path === temporary) throw cleanup;
+          await rm(path, options);
+        }),
+      ];
+      const error = "Rejected issue";
+      f.injected.runCodex = async () =>
+        successfulCodexResult(
+          issueEvent(f.publication.issues[0]!, { status: "failed", error }),
+        );
+      try {
+        const pending = publishScanInternal("scan", OPTIONS, f.injected);
+        if (point === "collision") {
+          await expect(pending).rejects.toMatchObject({ code: "EEXIST" });
+          expect(await readFile(temporary!, "utf8")).toBe(sentinel);
+        } else {
+          await expect(pending).rejects.toBe(failure);
+          expect(handle?.fd).toBe(-1);
+          if (point === "write")
+            expect(await readFile(temporary!, "utf8")).toBe("partial");
+          else expect(await Bun.file(temporary!).exists()).toBe(false);
+        }
+        expect(await readFile(f.latest, "utf8")).toBe(f.previous);
+        const archives = (await readdir(f.directory)).filter((name) =>
+          name.startsWith(f.digest + "-"),
+        );
+        expect(archives).toHaveLength(1);
+        expect(await readJson(join(f.directory, archives[0]!))).toMatchObject({
+          failed: [{ findingId: "finding-1", error }],
+        });
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+        await handle?.close();
+      }
+    });
+  }
+
+  test("requires an exact team and rejects a blank supplied project before reading a scan", async () => {
+    const publication = preparedPublication();
+    for (const [input, message] of [
+      [{ destination: "azure" }, "destination must be linear"],
+      [{ teamId: "  " }, "team is required"],
+      [{ projectId: "  " }, "project cannot be blank"],
+      [{ assigneeId: "user-id" }, "API key is required"],
+    ] as const) {
+      await expect(
+        publish(publication, { ...OPTIONS, ...input } as PublishScanOptions, {
+          prepare: rejecting("Invalid configuration reached the scan"),
+        }),
+      ).rejects.toThrow(message);
+    }
+  });
+});
+
+const unexpectedPublicationWork = rejecting("Nothing needs publication.");
+
+function successfulCodexResult(stdout = "") {
+  return { exitCode: 0, stdout, stderr: "" };
+}
+
+function unusedCodexCommand() {
+  return { command: "must-not-run" };
+}
+
+const recordReceipts =
+  (receipts: PublishScanResult[]) => async (receipt: PublishScanResult) => {
+    receipts.push(structuredClone(receipt));
+  };

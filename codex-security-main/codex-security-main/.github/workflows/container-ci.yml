@@ -1,0 +1,11 @@
+name: container-ci
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  container:
+    uses: ./.github/workflows/container-validate.yml

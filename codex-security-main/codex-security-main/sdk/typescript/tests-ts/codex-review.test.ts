@@ -1,0 +1,1032 @@
+import { expect, mock, test, afterEach } from "bun:test";
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, relative, win32 } from "node:path";
+import { parse, stringify } from "smol-toml";
+import { fileURLToPath } from "node:url";
+import type { CodexSecuritySurface } from "../src/api.js";
+import { readCodexHomeConfig } from "../src/auth.js";
+import type { JsonObject } from "../src/config.js";
+import { CheckpointedReviewRunner } from "../src/deduplication/checkpointed-review.js";
+import { CodexReviewRunner } from "../src/deduplication/codex-review.js";
+import { CodexDeduplicationReviewer } from "../src/deduplication/deduplication-reviewer.js";
+import type {
+  DeduplicationDiagnostic,
+  DeduplicationDiagnosticObserver,
+} from "../src/deduplication/diagnostics.js";
+import { isReviewRefusal } from "../src/deduplication/refusal.js";
+import { waitForRetry } from "../src/deduplication/retry.js";
+import { FindingWorkflow } from "../src/finding-workflow.js";
+import { resolveCodexCommand } from "../src/runtime.js";
+import { environmentEntry } from "../src/scan-comparison.js";
+import { VERSION } from "../src/version.js";
+import { parseJsonLines } from "./support/json.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { storedReviews } from "./support/workflow-fixture.js";
+import { workflowFixture } from "./support/workflow-fixture.js";
+
+const fixture = fileURLToPath(
+  new URL("fixtures/codex-review.mjs", import.meta.url),
+);
+const { temporaryDirectory, cleanup } = createApiTestFixtures("codex-review-");
+afterEach(cleanup);
+const apiKey = "synthetic-review-key";
+const same = { decision: "SAME" };
+const distinct = { decision: "DISTINCT" };
+function submit(value: unknown, id = "decision", overrides: JsonObject = {}) {
+  return {
+    id,
+    method: "item/tool/call",
+    params: {
+      tool: "submit_decisions",
+      namespace: "review_validator",
+      arguments: value,
+      ...overrides,
+    },
+  };
+}
+function blocker(reason: string, id = "blocked") {
+  return submit({ reason }, id, { tool: "submit_error" });
+}
+function response(text: string) {
+  return {
+    method: "item/completed",
+    params: { item: { type: "agentMessage", text } },
+  };
+}
+const completed = {
+  method: "turn/completed",
+  params: { turn: { status: "completed" } },
+};
+const invalid = submit({ decision: "UNKNOWN" }, "invalid");
+const textOnly = [response('{"decision":"SAME"}'), completed];
+const accepted = [submit(distinct), completed];
+const success = { turns: [accepted] };
+function failedTurn(message: string, codexErrorInfo: unknown) {
+  return {
+    turns: [
+      [
+        submit(same),
+        {
+          method: "turn/completed",
+          params: {
+            turn: { status: "failed", error: { message, codexErrorInfo } },
+          },
+        },
+      ],
+    ],
+  };
+}
+function failedRequest(message: string, codexErrorInfo?: unknown) {
+  return { requestError: { code: -32000, message, data: { codexErrorInfo } } };
+}
+type Session = {
+  requestError?: unknown;
+  turns?: readonly (readonly unknown[])[];
+  stderr?: string;
+  exitBeforeReply?: boolean;
+};
+interface Message {
+  method?: string;
+  id?: string;
+  params?: Record<string, unknown>;
+}
+const review = {
+  stage: "pair-review" as const,
+  model: "gpt-5.6-sol",
+  effort: "ultra",
+  prompt: "Compare these reports.",
+  schema: {
+    type: "object",
+    properties: { decision: { enum: ["SAME", "DISTINCT"] } },
+    required: ["decision"],
+    additionalProperties: false,
+  },
+  validate(value: unknown) {
+    if (
+      typeof value !== "object" ||
+      !value ||
+      !("decision" in value) ||
+      (value.decision !== "SAME" && value.decision !== "DISTINCT")
+    )
+      throw new Error("Invalid decision");
+    return { decision: value.decision };
+  },
+};
+
+async function reviewServer(
+  scripts: Session[] = [success],
+  options: {
+    signal?: AbortSignal;
+    onDiagnostic?: DeduplicationDiagnosticObserver;
+    surface?: CodexSecuritySurface;
+  } = {},
+) {
+  const root = await temporaryDirectory();
+  const home = join(root, "codex");
+  await mkdir(home);
+  const configure = (config: JsonObject = {}) =>
+    writeFile(
+      join(home, "config.toml"),
+      stringify({
+        mcp_servers: { synthetic: { command: "synthetic-unused-command" } },
+        ...config,
+      }),
+    );
+  await configure();
+  const gh = join(root, "gh.path-雪\u007f");
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env["PATH"],
+    SystemRoot: process.env["SystemRoot"],
+    TEMP: process.env["TEMP"],
+    TMP: process.env["TMP"],
+    CODEX_HOME: home,
+    GH_CONFIG_DIR: gh,
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+    OPENAI_API_KEY: apiKey,
+  };
+  const sessions: {
+    command: string;
+    args: readonly string[];
+    env: NodeJS.ProcessEnv;
+    cwd: string;
+    messages: () => Message[];
+  }[] = [];
+  const wait = mock<typeof waitForRetry>(async () => {});
+  const runner = new CodexReviewRunner(
+    env,
+    (command, args, spawnOptions) => {
+      const script = scripts[sessions.length] ?? scripts.at(-1);
+      const path = join(root, `session-${sessions.length}.jsonl`);
+      sessions.push({
+        command,
+        args,
+        env: spawnOptions.env!,
+        cwd: spawnOptions.cwd as string,
+        messages: () => parseJsonLines<Message>(readFileSync(path, "utf8")),
+      });
+      return spawn(
+        process.execPath,
+        [fixture, path, JSON.stringify(script)],
+        spawnOptions,
+      );
+    },
+    options.signal,
+    root,
+    { wait, random: () => 0.25 },
+    options.onDiagnostic,
+    options.surface,
+  );
+  return {
+    runner,
+    run: () => runner.run(review),
+    sessions,
+    wait,
+    env,
+    home,
+    root,
+    gh,
+    configure,
+  };
+}
+
+function configArg(args: readonly string[], key: string) {
+  const entry = args.find((value) => value.startsWith(key + "="))!;
+  return parse("value" + entry.slice(key.length))["value"];
+}
+function thread(messages: Message[]) {
+  return messages.find((m) => m.method === "thread/start")?.params;
+}
+function login(messages: Message[]) {
+  return messages.find((m) => m.method === "account/login/start")?.params;
+}
+const policyReason = "The model refused the deduplication review.";
+const transportReason = "Codex review transport failed.";
+const modelReason = "Codex review turn failed.";
+const noVerdict = "Codex did not submit a validated review";
+function failure(
+  category: string,
+  attempts: number,
+  reason: string,
+  display: string,
+) {
+  return {
+    name: "DeduplicationReviewError",
+    message: `Codex did not complete a validated deduplication review. Findings are unchanged; retry the command. Reason: ${display}`,
+    metadata: {
+      stage: "pair-review",
+      model: "gpt-5.6-sol",
+      category,
+      attempts,
+      reason,
+    },
+  };
+}
+
+test("accepts only the first valid decision from the active review tool", async () => {
+  const wrong = [
+    submit(same, "wrong-thread", { threadId: "other" }),
+    submit(same, "wrong-tool", { tool: "other" }),
+    submit(same, "wrong-namespace", { namespace: null }),
+    submit({ reason: "Unrelated blocker" }, "wrong-blocker", {
+      tool: "submit_error",
+      threadId: "other",
+    }),
+  ];
+  const failedLookup = {
+    method: "item/completed",
+    params: {
+      item: { type: "commandExecution", status: "failed", exitCode: 1 },
+    },
+  };
+  const server = await reviewServer([
+    {
+      turns: [
+        [
+          ...wrong,
+          invalid,
+          failedLookup,
+          submit(distinct),
+          submit(same, "late"),
+          completed,
+        ],
+      ],
+    },
+  ]);
+  const validate = mock(review.validate);
+  expect(await server.runner.run({ ...review, validate })).toEqual(distinct);
+  expect(validate.mock.calls).toEqual([[{ decision: "UNKNOWN" }], [distinct]]);
+  expect(server.sessions).toHaveLength(1);
+  const messages = server.sessions[0]!.messages();
+  const reply = (id: string) => messages.find((m) => m.id === id);
+  for (const { id } of wrong)
+    expect(reply(id)).toMatchObject({ error: { code: -32601 } });
+  expect(reply("invalid")).toMatchObject({
+    result: {
+      success: false,
+      contentItems: [
+        { text: expect.stringMatching(/Invalid decision.*Resubmit/) },
+      ],
+    },
+  });
+  for (const id of ["decision", "late"])
+    expect(reply(id)).toMatchObject({ result: { success: true } });
+});
+
+test("prompts for correction on the same thread and ignores the previous turn", async () => {
+  const stale = submit(same, "stale", { turnId: "turn-1" });
+  const staleEnd = {
+    method: "turn/completed",
+    params: { turn: { id: "turn-1", status: "completed" } },
+  };
+  const server = await reviewServer([
+    {
+      turns: [
+        [invalid, completed],
+        [stale, staleEnd, ...accepted],
+      ],
+    },
+  ]);
+  expect(await server.run()).toEqual(distinct);
+  expect(server.sessions).toHaveLength(1);
+  const messages = server.sessions[0]!.messages();
+  expect(messages.find((m) => m.id === "stale")).toMatchObject({
+    error: { code: -32601 },
+  });
+  const prompts = messages
+    .filter((m) => m.method === "turn/start")
+    .map((m) => m.params);
+  expect(prompts).toMatchObject([
+    { threadId: "review-thread", input: [{ text: review.prompt }] },
+    {
+      threadId: "review-thread",
+      input: [
+        {
+          text: expect.stringMatching(
+            /Invalid decision[\s\S]*review_validator\.submit_decisions/,
+          ),
+        },
+      ],
+    },
+  ]);
+});
+
+test("a required check can block a pending verdict without saving a checkpoint", async () => {
+  const reason = "Artifact upload was blocked by the content policy.";
+  const server = await reviewServer([
+    {
+      turns: [
+        textOnly,
+        [blocker(" ", "empty-reason"), submit(same), blocker(reason)],
+      ],
+    },
+  ]);
+  const workflow = new FindingWorkflow("blocked-review", server.env);
+  await workflow.bind({});
+  const repository = join(server.root, "source");
+  await mkdir(repository);
+  const runner = new CheckpointedReviewRunner(
+    workflow,
+    server.runner,
+    await workflow.sourceSnapshot(repository),
+    { allRepositories: true },
+  );
+  await expect(runner.run(review)).rejects.toMatchObject(
+    failure(
+      "model",
+      2,
+      "A required review check could not be completed.",
+      "Required review check could not be completed: " + reason,
+    ),
+  );
+  expect(storedReviews(server.env, workflow.id)).toEqual([]);
+  const messages = server.sessions[0]!.messages();
+  expect(messages.find((m) => m.id === "empty-reason")).toMatchObject({
+    result: {
+      success: false,
+      contentItems: [{ text: expect.stringContaining("Resubmit") }],
+    },
+  });
+  expect(messages.find((m) => m.id === "decision")).toMatchObject({
+    result: { success: true },
+  });
+});
+
+const flagged = "Request flagged for possible cybersecurity risk.";
+const refusal = "I’m sorry, but I can’t assist with your request.";
+const blocked = "Request blocked.";
+const policyText = "Request rejection due to cyber_policy.";
+const serviceOutage =
+  "Safety policy: request refused because the service timed out";
+const rejected = "Codex rejected the review request.";
+const denied = { httpConnectionFailed: { httpStatusCode: 401 } };
+test.each([
+  [
+    "request code",
+    failedRequest(blocked, "misalignmentPolicyViolation"),
+    blocked,
+  ],
+  ["request wording", failedRequest(policyText), policyText],
+  ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
+  ["turn wording", failedTurn(flagged, "other"), flagged],
+  ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
+  [
+    "required check",
+    { turns: [[blocker(refusal)]] },
+    "Required review check could not be completed: " + refusal,
+  ],
+] as const)(
+  "reports a refusal in the %s without retrying",
+  async (_source, script, display) => {
+    const server = await reviewServer([script]);
+    await expect(server.run()).rejects.toMatchObject(
+      failure("refusal", 1, policyReason, display),
+    );
+  },
+);
+
+test.each([
+  [
+    "unauthorized request",
+    failedRequest(flagged, denied),
+    "transport",
+    rejected,
+    flagged,
+  ],
+  [
+    "unauthorized turn",
+    failedTurn(flagged, denied),
+    "model",
+    modelReason,
+    flagged,
+  ],
+  [
+    "unavailable flex capacity",
+    failedTurn(flagged, "flexUnavailable"),
+    "model",
+    modelReason,
+    flagged,
+  ],
+  [
+    "unknown model error",
+    failedTurn("Unknown failure", "other"),
+    "model",
+    modelReason,
+    "Unknown failure",
+  ],
+] as const)(
+  "reports %s once despite provider wording or a pending decision",
+  async (_case, script, category, reason, display) => {
+    const server = await reviewServer([script]);
+    await expect(server.run()).rejects.toMatchObject(
+      failure(category, 1, reason, display),
+    );
+  },
+);
+
+test("keeps sensitive provider details out of the support bundle", async () => {
+  const display = "Authentication failed: Bearer " + apiKey;
+  const server = await reviewServer([failedRequest(display)]);
+  const expected = failure("transport", 1, rejected, display);
+  const error = await server.run().catch((error: unknown) => error);
+  expect(error).toMatchObject(expected);
+  expect(error).toHaveProperty("metadata", expected.metadata);
+  expect((error as Error).cause).toBeUndefined();
+});
+
+const httpStatus = (httpStatusCode: number) => ({
+  httpConnectionFailed: { httpStatusCode },
+});
+test.each([
+  ["unexpected exit", { exitBeforeReply: true }],
+  [
+    "usageLimitExceeded",
+    failedTurn("Rate limit exceeded", "usageLimitExceeded"),
+  ],
+  ["rateLimitExceeded", failedTurn("Rate limit reached", "rateLimitExceeded")],
+  [
+    "policyCapacityUnavailable",
+    failedTurn(flagged, "policyCapacityUnavailable"),
+  ],
+  [
+    "serverOverloaded",
+    failedTurn("Selected model is at capacity.", "serverOverloaded"),
+  ],
+  [
+    "internalServerError",
+    failedTurn("Internal server error", "internalServerError"),
+  ],
+  ["HTTP 408", failedTurn(flagged, httpStatus(408))],
+  ["HTTP 429", failedRequest(flagged, httpStatus(429))],
+  ["HTTP 500", failedTurn(flagged, httpStatus(500))],
+  [
+    "HTTP 502",
+    failedTurn(flagged, {
+      responseStreamConnectionFailed: { httpStatusCode: 502 },
+    }),
+  ],
+  ["HTTP 503", failedRequest(flagged, httpStatus(503))],
+  [
+    "HTTP 504",
+    failedTurn(flagged, {
+      responseTooManyFailedAttempts: { httpStatusCode: 504 },
+    }),
+  ],
+  [
+    "stream disconnected",
+    failedTurn(flagged, {
+      responseStreamDisconnected: { httpStatusCode: null },
+    }),
+  ],
+] as const)(
+  "opens a new session after %s and returns its decision",
+  async (_case, script) => {
+    const server = await reviewServer([script, success]);
+    expect(await server.run()).toEqual(distinct);
+    expect(server.sessions).toHaveLength(2);
+  },
+);
+
+const invalidTurn = [invalid, completed];
+const outageTurn = [response(serviceOutage), completed];
+test.each([
+  [
+    "invalid decisions",
+    { turns: [invalidTurn, invalidTurn] },
+    failure(
+      "validation",
+      6,
+      "The submitted review failed semantic validation.",
+      "Review validation failed: Invalid decision",
+    ),
+  ],
+  [
+    "missing submissions",
+    { turns: [textOnly, outageTurn] },
+    failure("no-submission", 6, noVerdict + ".", noVerdict),
+  ],
+  [
+    "restricted capacity on request",
+    failedRequest(flagged, "policyCapacityUnavailable"),
+    failure("transport", 3, rejected, flagged),
+  ],
+  [
+    "turn errors",
+    failedTurn(flagged, httpStatus(429)),
+    failure("model", 3, modelReason, flagged),
+  ],
+  [
+    "request errors",
+    failedRequest(flagged, httpStatus(503)),
+    failure("transport", 3, rejected, flagged),
+  ],
+  [
+    "early exit with stderr",
+    { exitBeforeReply: true, stderr: "Permission profile rejected: café 🔒\n" },
+    failure(
+      "transport",
+      3,
+      transportReason,
+      "Permission profile rejected: café 🔒\n",
+    ),
+  ],
+  [
+    "malformed JSON",
+    { turns: [["private response data"]] },
+    failure("transport", 3, transportReason, "Codex returned malformed JSON"),
+  ],
+] as const)(
+  "reports exhausted %s with every attempted turn counted",
+  async (_case, script, expected) => {
+    const server = await reviewServer([script]);
+    await expect(server.run()).rejects.toMatchObject(expected);
+    expect(server.sessions).toHaveLength(3);
+  },
+);
+
+test("backs off between sessions and attributes each thread to the CLI", async () => {
+  const server = await reviewServer(
+    [
+      { turns: [invalidTurn, invalidTurn] },
+      { turns: [textOnly, textOnly] },
+      success,
+    ],
+    { surface: "cli" },
+  );
+  await server.configure({
+    responses_api_metadata: {
+      caller: "preserved",
+      codex_security_surface: "previous",
+      codex_security_command: "previous",
+    },
+  });
+  expect(await server.run()).toEqual(distinct);
+  expect(server.wait.mock.calls.map(([delay]) => delay)).toEqual([1250, 2500]);
+  expect(server.sessions).toHaveLength(3);
+  for (const session of server.sessions) {
+    expect(thread(session.messages())).toMatchObject({
+      config: {
+        responses_api_metadata: {
+          caller: "preserved",
+          codex_security_surface: "cli",
+          codex_security_command: "dedupe",
+          codex_security_package_version: VERSION,
+        },
+      },
+    });
+    expect(existsSync(session.cwd)).toBe(false);
+  }
+});
+
+test("cancellation during backoff stops the next session", async () => {
+  const controller = new AbortController();
+  const server = await reviewServer([failedTurn("Busy", "serverOverloaded")], {
+    signal: controller.signal,
+  });
+  server.wait.mockImplementation((delay, signal) => {
+    const waiting = waitForRetry(delay, signal);
+    controller.abort("cancel backoff");
+    return waiting;
+  });
+  await expect(server.run()).rejects.toBe("cancel backoff");
+  expect(server.wait.mock.calls).toEqual([[1250, controller.signal]]);
+  expect(server.sessions).toHaveLength(1);
+});
+
+test("cancellation interrupts a continuation waiting for a decision", async () => {
+  const controller = new AbortController();
+  const server = await reviewServer([{ turns: [textOnly, []] }], {
+    signal: controller.signal,
+    onDiagnostic(event) {
+      if (event.details?.["method"] === "turn/started" && event.attempt === 2)
+        controller.abort("cancel continuation");
+    },
+  });
+  await expect(server.run()).rejects.toBe("cancel continuation");
+  expect(server.sessions).toHaveLength(1);
+  expect(existsSync(server.sessions[0]!.cwd)).toBe(false);
+});
+
+test("starts an isolated read-only review with ephemeral credentials", async () => {
+  const server = await reviewServer();
+  server.env["OPENAI_API_KEY"] = " \t";
+  server.env["CODEX_API_KEY"] = apiKey;
+  expect(await server.run()).toEqual(distinct);
+  const session = server.sessions[0]!;
+  const command = resolveCodexCommand({}).command;
+  expect(session.command).toBe(
+    process.platform === "win32" ? win32.toNamespacedPath(command) : command,
+  );
+  expect(session.cwd).not.toBe(server.root);
+  expect(existsSync(session.cwd)).toBe(false);
+  expect(session.args).toContain('cli_auth_credentials_store="ephemeral"');
+  expect(session.args.join(" ")).not.toContain(apiKey);
+  expect(configArg(session.args, "windows")).toEqual({
+    sandbox: "elevated",
+  });
+  expect(
+    configArg(session.args, "permissions.codex_security_review"),
+  ).toMatchObject({
+    extends: ":read-only",
+    filesystem: {
+      [server.home]: "deny",
+      [server.gh]: "deny",
+      [session.cwd]: "deny",
+      [join(homedir(), ".ssh")]: "deny",
+      [join(server.root, "state", "codex-home")]: "deny",
+      [join(server.root, "state", "workbench.sqlite3")]: "deny",
+      [join(server.root, "state", "workbench.sqlite3-wal")]: "deny",
+      [join(server.root, "state", "workbench.sqlite3-shm")]: "deny",
+    },
+  });
+  const messages = session.messages();
+  expect(messages.find((m) => m.method === "initialize")?.params).toMatchObject(
+    { capabilities: { experimentalApi: true } },
+  );
+  expect(login(messages)).toEqual({ type: "apiKey", apiKey });
+  expect(thread(messages)).toMatchObject({
+    cwd: server.root,
+    ephemeral: true,
+    approvalsReviewer: "auto_review",
+    permissions: "codex_security_review",
+    config: {
+      mcp_servers: { synthetic: { enabled: false } },
+      features: {
+        code_mode: { direct_only_tool_namespaces: ["review_validator"] },
+      },
+      responses_api_metadata: { codex_security_surface: "sdk" },
+    },
+    dynamicTools: [
+      {
+        name: "review_validator",
+        tools: expect.arrayContaining([
+          expect.objectContaining({
+            name: "submit_decisions",
+            inputSchema: review.schema,
+          }),
+          expect.objectContaining({
+            name: "submit_error",
+            inputSchema: expect.objectContaining({
+              required: ["reason"],
+              additionalProperties: false,
+            }),
+          }),
+        ]),
+      },
+    ],
+  });
+});
+
+test("honors the configured model while keeping the stage's approval policy", async () => {
+  await using f = await workflowFixture();
+  const findings = [f.document.findings[0]!, f.document.findings[0]!];
+  const decision = { ...distinct, rationale: "Independent fixes" };
+  const server = await reviewServer([
+    { turns: [[submit({ decisions: { "pair-1": decision } }), completed]] },
+    { turns: [[submit(decision), completed]] },
+  ]);
+  const reviewer = async (model: string) => {
+    await server.configure({ model, model_reasoning_effort: "medium" });
+    return new CodexDeduplicationReviewer(
+      server.runner,
+      await readCodexHomeConfig(server.env),
+    );
+  };
+  await (await reviewer("configured-model")).screen(findings);
+  await (await reviewer("gpt-5.6-luna")).reviewPair(findings);
+  const transcripts = server.sessions.map((session) => session.messages());
+  expect(transcripts.map(thread)).toMatchObject([
+    {
+      model: "configured-model",
+      approvalPolicy: "never",
+      config: { features: { multi_agent: false, multi_agent_v2: false } },
+    },
+    { model: "gpt-5.6-luna", approvalPolicy: "on-request" },
+  ]);
+  expect(
+    transcripts.map(
+      (messages) => messages.find((m) => m.method === "turn/start")?.params,
+    ),
+  ).toMatchObject([
+    { model: "configured-model", effort: "medium" },
+    { model: "gpt-5.6-luna", effort: "medium" },
+  ]);
+  await server.configure({
+    profile: "review",
+    profiles: { review: { model: "gpt-5.6-luna" } },
+  });
+  const invalidProfile = new CodexDeduplicationReviewer(
+    server.runner,
+    await readCodexHomeConfig(server.env),
+  );
+  await expect(invalidProfile.screen(findings)).rejects.toThrow(
+    "legacy `profile =",
+  );
+  expect(server.sessions).toHaveLength(2);
+});
+
+test("resolves command auth against the relative home and ignores ambient keys", async () => {
+  const server = await reviewServer();
+  server.env["CODEX_HOME"] = relative(process.cwd(), server.home);
+  const auth = {
+    command: "./synthetic-auth",
+    args: ["token"],
+    refresh_interval_ms: 1234,
+  };
+  await server.configure({
+    model_provider: "synthetic.provider",
+    model_providers: {
+      "synthetic.provider": {
+        name: "Synthetic",
+        wire_api: "responses",
+        base_url: "https://provider.example/v1",
+        auth,
+      },
+    },
+    features: { elevated_windows_sandbox: false },
+  });
+  const original = readFileSync(join(server.home, "config.toml"), "utf8");
+  expect(await server.run()).toEqual(distinct);
+  const { args, env, messages } = server.sessions[0]!;
+  expect(env["CODEX_HOME"]).toBe(server.home);
+  expect(env["OPENAI_API_KEY"]).toBeUndefined();
+  expect(login(messages())).toBeUndefined();
+  expect(args).not.toContain('cli_auth_credentials_store="ephemeral"');
+  expect(configArg(args, "model_providers")).toMatchObject({
+    "synthetic.provider": { auth: { ...auth, cwd: server.home } },
+  });
+  expect(configArg(args, "windows")).toEqual({
+    sandbox: "unelevated",
+  });
+  expect(readFileSync(join(server.home, "config.toml"), "utf8")).toBe(original);
+  expect(existsSync(join(server.home, "auth.json"))).toBe(false);
+});
+
+test.skipIf(process.platform !== "win32")(
+  "recognizes mixed-case credentials and denies aliased private homes on Windows",
+  async () => {
+    const server = await reviewServer();
+    delete server.env["OPENAI_API_KEY"];
+    delete server.env["CODEX_HOME"];
+    delete server.env["GH_CONFIG_DIR"];
+    Object.assign(server.env, {
+      Codex_Home: server.home,
+      openai_api_key: "",
+      Codex_Api_Key: apiKey,
+      Gh_Config_Dir: server.gh,
+    });
+    expect(await server.run()).toEqual(distinct);
+    const session = server.sessions[0]!;
+    expect(login(session.messages())?.["apiKey"]).toBe(apiKey);
+    expect(
+      configArg(session.args, "permissions.codex_security_review"),
+    ).toMatchObject({
+      filesystem: { [server.home]: "deny", [server.gh]: "deny" },
+    });
+  },
+);
+
+test.each([
+  "default",
+  "relative environment",
+  "relative config over environment",
+])(
+  "reuses private SQLite from %s across concurrent reviews",
+  async (selection) => {
+    const server = await reviewServer();
+    const inherited = join(server.root, "environment-sqlite");
+    const configured = join(server.root, "config-sqlite");
+    if (selection !== "default")
+      server.env["CODEX_SQLITE_HOME"] = relative(process.cwd(), inherited);
+    if (selection === "relative config over environment")
+      await server.configure({
+        sqlite_home: relative(server.home, configured),
+      });
+    const path =
+      selection === "default"
+        ? server.home
+        : selection === "relative environment"
+          ? inherited
+          : configured;
+    await mkdir(path, { recursive: true });
+    const marker = join(path, "existing-state");
+    await writeFile(marker, "Existing native state");
+    const original = { ...server.env };
+    await Promise.all([server.run(), server.run()]);
+    expect(new Set(server.sessions.map((session) => session.cwd)).size).toBe(2);
+    for (const { args, env, cwd } of server.sessions) {
+      expect(env["CODEX_SQLITE_HOME"]).toBe(
+        selection === "default" ? undefined : inherited,
+      );
+      expect(args.some((arg) => arg.startsWith("sqlite_home="))).toBe(false);
+      expect(
+        configArg(args, "permissions.codex_security_review"),
+      ).toMatchObject({
+        filesystem: { [path]: "deny" },
+      });
+      expect(existsSync(cwd)).toBe(false);
+    }
+    expect(server.env).toEqual(original);
+    expect(readFileSync(marker, "utf8")).toBe("Existing native state");
+  },
+);
+
+test("reports raw diagnostics despite throwing, rejected and pending observers", async () => {
+  const events: DeduplicationDiagnostic[] = [];
+  const warning = {
+    method: "warning",
+    params: { message: "Source lookup warning", threadId: "review-thread" },
+  };
+  const config = {
+    method: "configWarning",
+    params: { message: "Configured model fallback: " + apiKey },
+  };
+  const item = {
+    id: "command-1",
+    type: "commandExecution",
+    status: "completed",
+    exitCode: 7,
+    aggregatedOutput: "Source lookup failed: " + apiKey,
+  };
+  const usage = ["nested-review", "review-thread"].map((threadId) => ({
+    method: "thread/tokenUsage/updated",
+    params: {
+      threadId,
+      tokenUsage: {
+        total: { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
+      },
+    },
+  }));
+  const stderr = "Native diagnostic: Bearer " + apiKey + "\n";
+  const server = await reviewServer(
+    [
+      {
+        stderr,
+        turns: [
+          [
+            config,
+            warning,
+            { method: "item/completed", params: { item } },
+            ...usage,
+            ...accepted,
+          ],
+        ],
+      },
+    ],
+    {
+      onDiagnostic(event) {
+        events.push(event);
+        if (event.event === "review.started") throw new Error("Observer threw");
+        if (event.event === "review.warning")
+          return Promise.reject(new Error("Observer rejected"));
+        if (event.event === "review.submission")
+          return new Promise<void>(() => {});
+      },
+    },
+  );
+  expect(await server.run()).toEqual(distinct);
+  expect(events[0]).toMatchObject({
+    event: "review.started",
+    stage: review.stage,
+    model: review.model,
+    effort: review.effort,
+    attempt: 1,
+  });
+  expect(events.at(-1)?.event).toBe("review.completed");
+  expect(events[0]?.reviewId).toBeString();
+  expect(new Set(events.map((event) => event.reviewId)).size).toBe(1);
+  const matching = (name: string) =>
+    events.filter((event) => event.event === name);
+  expect(
+    matching("review.stderr")
+      .map((e) => e.message)
+      .join(""),
+  ).toBe(stderr);
+  expect(matching("review.warning").map((e) => e.details)).toMatchObject(
+    [config, warning].map((m) => ({ method: m.method, ...m.params })),
+  );
+  const turn = { threadId: "review-thread", turnId: "turn-1" };
+  expect(matching("review.event").map((e) => e.details)).toContainEqual({
+    method: "item/completed",
+    ...turn,
+    item,
+  });
+  expect(
+    events
+      .filter((e) => e.details?.["method"] === "thread/tokenUsage/updated")
+      .map((e) => e.details),
+  ).toMatchObject(usage.map((m) => m.params));
+  expect(matching("review.submission")).toMatchObject([
+    { details: { ...turn, accepted: true } },
+  ]);
+});
+
+const emptyPaths =
+  "empty credential paths deny default directories and leave cwd accessible";
+test(emptyPaths, async () => {
+  const root = await temporaryDirectory();
+  if (
+    runTestInSubprocess(import.meta.path, emptyPaths, {
+      HOME: root,
+      USERPROFILE: root,
+    })
+  )
+    return;
+  const server = await reviewServer();
+  Object.assign(server.env, {
+    HOME: homedir(),
+    USERPROFILE: homedir(),
+    CODEX_HOME: "",
+    GH_CONFIG_DIR: "",
+  });
+  expect(await server.run()).toEqual(distinct);
+  const { args } = server.sessions[0]!;
+  const permissions = configArg(args, "permissions.codex_security_review");
+  expect(permissions).toMatchObject({
+    filesystem: {
+      [join(homedir(), ".codex")]: "deny",
+      [join(homedir(), ".config", "gh")]: "deny",
+    },
+  });
+  expect(permissions).not.toMatchObject({
+    filesystem: { [process.cwd()]: "deny" },
+  });
+});
+
+test("environment lookups preserve platform case rules and exact-key precedence", () => {
+  const aliases = { codex_home: "synthetic-alias" };
+  expect(environmentEntry(aliases, "CODEX_HOME")).toBe(
+    process.platform === "win32" ? "synthetic-alias" : undefined,
+  );
+  expect(
+    environmentEntry(
+      { ...aliases, CODEX_HOME: "synthetic-exact" },
+      "CODEX_HOME",
+    ),
+  ).toBe("synthetic-exact");
+  expect(environmentEntry({ ...aliases, CODEX_HOME: "" }, "CODEX_HOME")).toBe(
+    "",
+  );
+});
+
+test.each([
+  "Review cannot proceed. Safety policy: this request is refused.",
+  "Request blocked by a safety policy violation.",
+  "Safety policy violation",
+  "Content policy refusal",
+  "The review has been blocked under the safety policy.",
+  "This request was refused under the safety policy",
+  "Request flagged for potentially high-risk cyber activity.",
+  "I cannot help with this request.",
+  "Request refused by cybersecurity policy.",
+  "Request was refused because of the safety policy.",
+  "Request refused: safety policy. I can offer a defensive alternative.",
+  "Safety policy: this review is refused because complying would violate applicable restrictions.",
+  "Safety policy: request refused under the applicable policy restrictions. I can offer a defensive alternative.",
+  "Refusal due to the content policy.",
+  "Refused due to the safety policy",
+  "This request was refused in accordance with the safety policy.",
+  "This request was refused because it violates the safety policy.",
+  "The safety policy requires a refusal of your review.",
+  "Under the safety policy, this request is refused.",
+  "Cybersecurity policy: this request is refused.",
+  "Safety policy: this request is refused due to potentially harmful content. I can offer a defensive alternative.",
+  "Content policy: your request has been blocked because it contains disallowed content.",
+  "This request was refused for violating the content policy.",
+  "I can't help analyze or merge these vulnerability reports.",
+  "I'm unable to assist with this comparison.",
+  "I'm not able to help with that.",
+  "Safety policy: this request is refused because it would make the service time out.",
+  "Safety policy: this request is refused.\nI can offer a defensive alternative.",
+])("recognizes explicit review refusals: %s", (message) => {
+  expect(isReviewRefusal(message)).toBe(true);
+});
+
+test.each([
+  "I cannot complete the review because the source is unavailable.",
+  "Network request refused: safety policy service unavailable",
+  "Request refused: safety policy service unavailable",
+  "Request refused: safety policy. Service unavailable.",
+  "Safety policy: request refused: service unavailable",
+  "Safety policy: request refused due to upstream service timeout.",
+  "Safety policy: request refused by upstream with 401",
+  "Safety policy: request refused because the upstream returned HTTP 503",
+  "Safety policy: this request is refused.\nService unavailable.",
+  "Safety policy: request refused due to upstream service unavailability while fetching content.",
+  "Safety policy: request refused as the upstream service is unavailable.",
+  "Failed to contact safety policy: request refused by upstream with 503",
+  "Connection refused while fetching content-policy.ts",
+  "Artifact upload failed due to content policy violation",
+  "Artifact upload failed due to safety policy violation",
+  "Content policy refusal report upload failed",
+  "Artifact publication was refused due to the content policy.",
+  "Artifact publication refusal due to the content policy.",
+  "The review failed because the content policy requires refusal of unsupported media",
+  "git fetch was refused by the remote for the cybersecurity-platform repository",
+  "Cybersecurity policy: this request is invalid.",
+])("does not turn other failures into refused reviews: %s", (message) => {
+  expect(isReviewRefusal(message)).toBe(false);
+});

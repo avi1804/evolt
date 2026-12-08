@@ -1,0 +1,680 @@
+import {
+  verifyInstalledCli,
+  runSmokeCommand as run,
+  installedMcpServer,
+  assertScriptLauncher,
+  verifyInstalledPlugin,
+} from "./smoke-published-package.mjs";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
+import { resolveNpm } from "./package-smoke-npm.mjs";
+import { smokeStackRun } from "./smoke-stack-run.mjs";
+import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
+
+const {
+  commandTimeoutMs: PACKAGE_SMOKE_TIMEOUT_MS,
+  installTimeoutMs: PACKAGE_SMOKE_INSTALL_TIMEOUT_MS,
+  deepScanTimeoutMs: PACKAGE_SMOKE_DEEP_SCAN_TIMEOUT_MS,
+} = packageSmokeTimeouts();
+const packageRoot = fileURLToPath(new URL("../", import.meta.url));
+const packageManifest = JSON.parse(
+  await readFile(new URL("../package.json", import.meta.url), "utf8"),
+);
+const pluginContract = JSON.parse(
+  await readFile(
+    new URL(
+      "../../../plugins/codex-security/plugin-files.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+
+async function resolveArchive() {
+  const args = process.argv.slice(2);
+  if (args[0] === "--") args.shift();
+
+  if (args.length > 1) {
+    throw new Error("Usage: node scripts/smoke-package.mjs [npm-tarball]");
+  }
+
+  if (args.length === 1) return resolve(args[0]);
+
+  const archiveDirectory = resolve(packageRoot, "../../dist");
+  let entries;
+  try {
+    entries = await readdir(archiveDirectory, { withFileTypes: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    throw new Error(
+      "No packed npm tarball found. Run pnpm pack --pack-destination ../../dist first.",
+      { cause: error },
+    );
+  }
+
+  const archives = entries.filter(
+    (entry) => entry.isFile() && entry.name.endsWith(".tgz"),
+  );
+  if (archives.length !== 1) {
+    throw new Error(
+      `Expected exactly one packed npm tarball in ${archiveDirectory}; found ${archives.length}.`,
+    );
+  }
+
+  return join(archiveDirectory, archives[0].name);
+}
+
+async function smokeNestedDeepScanWorker(installedRoot, consumer, sdk) {
+  const codexCommand = sdk.resolveCodexCommand();
+  assert.equal(
+    isAbsolute(codexCommand.command),
+    true,
+    "The bundled Codex executable must resolve to an absolute path.",
+  );
+
+  const workerHome = join(consumer, "nested-worker-home");
+  await mkdir(workerHome, { recursive: true, mode: 0o700 });
+  const parentEnvironment = sdk.pluginExecutionEnvironment(process.execPath, {
+    PATH: "",
+    HOME: workerHome,
+    USERPROFILE: workerHome,
+    CODEX_HOME: workerHome,
+    ...(process.env.SystemRoot === undefined
+      ? {}
+      : { SystemRoot: process.env.SystemRoot }),
+    ...(process.env.WINDIR === undefined ? {} : { WINDIR: process.env.WINDIR }),
+  });
+  const pluginRoot = join(installedRoot, "_bundled_plugin");
+  const server = await installedMcpServer(pluginRoot);
+  assertScriptLauncher(server);
+  const inherited = new Set([
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SystemRoot",
+    "WINDIR",
+    ...server.env_vars,
+  ]);
+  const workerEnvironment = Object.fromEntries(
+    Object.entries(parentEnvironment).filter(
+      ([name, value]) => value !== undefined && inherited.has(name),
+    ),
+  );
+  assert.equal(
+    workerEnvironment.CODEX_CLI_PATH,
+    codexCommand.command,
+    "The installed plugin must propagate the bundled Codex path into nested workers.",
+  );
+
+  await verifyInstalledPlugin(
+    pluginRoot,
+    {
+      ...workerEnvironment,
+      CODEX_MCP_NODE_PATH: process.execPath,
+    },
+    server,
+  );
+  const globalCodex = spawnSync("codex", ["--version"], {
+    cwd: consumer,
+    encoding: "utf8",
+    env: workerEnvironment,
+    windowsHide: true,
+  });
+  assert.equal(
+    globalCodex.error?.code,
+    "ENOENT",
+    "Nested-worker smoke must not depend on a globally installed codex executable.",
+  );
+  const codexVersion = run(codexCommand.command, ["--version"], {
+    cwd: consumer,
+    env: workerEnvironment,
+    capture: true,
+  });
+  assert.match(codexVersion, /^codex-cli\s+\d/u);
+
+  const workerSdkBridge = join(consumer, "nested-worker-sdk.mjs");
+  await writeFile(
+    workerSdkBridge,
+    'export { Codex } from "@openai/codex-sdk";\n',
+  );
+  const { Codex } = await import(pathToFileURL(workerSdkBridge).href);
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(new Error("The nested Codex worker did not start.")),
+    15_000,
+  );
+  let started = false;
+  try {
+    const codex = new Codex({
+      codexPathOverride: workerEnvironment.CODEX_CLI_PATH,
+      env: workerEnvironment,
+      baseUrl: "http://127.0.0.1:1/v1",
+      apiKey: "synthetic-codex-security-package-smoke",
+    });
+    const { events } = await codex
+      .startThread({
+        threadSource: "security_scan",
+        workingDirectory: workerHome,
+        skipGitRepoCheck: true,
+        sandboxMode: "read-only",
+      })
+      .runStreamed("Validate packaged nested worker startup.", {
+        signal: controller.signal,
+      });
+    for await (const event of events) {
+      if (event.type === "thread.started") {
+        started = true;
+        controller.abort();
+        break;
+      }
+    }
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+  }
+  assert.equal(
+    started,
+    true,
+    "The installed package must launch an actual nested Codex worker without codex on PATH.",
+  );
+}
+
+const archive = await resolveArchive();
+assert.equal(
+  (await stat(archive)).isFile(),
+  true,
+  `Packed npm tarball is not a regular file: ${archive}.`,
+);
+
+const expectedPluginFiles = pluginContractFiles(pluginContract).sort();
+
+const consumer = await mkdtemp(join(tmpdir(), "codex-security-package-"));
+try {
+  await writeFile(
+    join(consumer, "package.json"),
+    `${JSON.stringify({
+      name: "codex-security-package-smoke",
+      private: true,
+      type: "module",
+    })}\n`,
+  );
+
+  const npm = await resolveNpm();
+  run(
+    npm.command,
+    [
+      ...npm.args,
+      "install",
+      "--engine-strict",
+      "--prefer-online",
+      "--include=optional",
+      "--ignore-scripts",
+      "--package-lock=false",
+      "--no-audit",
+      "--no-fund",
+      archive,
+      `typescript@${packageManifest.devDependencies.typescript}`,
+      `@types/node@${packageManifest.devDependencies["@types/node"]}`,
+    ],
+    { cwd: consumer, timeout: PACKAGE_SMOKE_INSTALL_TIMEOUT_MS },
+  );
+
+  const installedRoot = join(
+    consumer,
+    "node_modules",
+    ...packageManifest.name.split("/"),
+  );
+  const installedManifest = JSON.parse(
+    await readFile(join(installedRoot, "package.json"), "utf8"),
+  );
+  assert.equal(installedManifest.name, packageManifest.name);
+  assert.equal(installedManifest.version, packageManifest.version);
+
+  const installedPluginFiles = await bundledPluginFiles(
+    join(installedRoot, "_bundled_plugin"),
+  );
+  assert.deepEqual(
+    installedPluginFiles.filter((path) => path.endsWith(".node")),
+    [],
+    "The bundled plugin must run without native addons.",
+  );
+  assert.deepEqual(
+    installedPluginFiles,
+    expectedPluginFiles,
+    "Installed npm package does not match the complete bundled-plugin contract.",
+  );
+
+  await cp(
+    join(packageRoot, "scripts", "fixtures", "package-consumer.ts"),
+    join(consumer, "consumer.ts"),
+  );
+  run(
+    process.execPath,
+    [
+      join(consumer, "node_modules", "typescript", "bin", "tsc"),
+      "--strict",
+      "--noEmitOnError",
+      "--target",
+      "ES2022",
+      "--lib",
+      "ESNext",
+      "--module",
+      "NodeNext",
+      "--types",
+      "node",
+      "consumer.ts",
+    ],
+    { cwd: consumer },
+  );
+
+  const { sdk, server } = await import(
+    pathToFileURL(join(consumer, "consumer.js")).href
+  );
+  for (const name of [
+    "CodexSecurity",
+    "publishScan",
+    "publishScanToCustom",
+    "checkScanPublication",
+    "deduplicateScan",
+    "deduplicateRecords",
+    "classifySeverity",
+    "classifyScanSeverity",
+    "classifyScanDirectorySeverity",
+    "matchScanFindings",
+    "securityPolicyDiff",
+    "loadProjectConfig",
+    "resolveProjectConfig",
+    "prepareExternalPublication",
+    "prepareNormalizedExternalPublication",
+    "normalizeOpenGrepFindings",
+    "readOpenGrepFindings",
+  ]) {
+    assert.equal(typeof sdk[name], "function", name);
+  }
+
+  assert.equal(typeof sdk.CodexSecurity.prototype.patch, "function");
+  assert.equal(typeof sdk.CodexSecurity.prototype.generatePolicy, "function");
+  const result = await sdk.matchScanFindings({ before: [], after: [] });
+  assert.deepEqual(result.matches, []);
+  assert.deepEqual(result.uncertain, []);
+  const input = {
+    scan: { mode: "deep", deep: { subagents_per_worker: 0 } },
+    policy: { fail_on_severity: "high" },
+  };
+  const configPath = join(consumer, "scan.json");
+  await writeFile(configPath, JSON.stringify(input));
+  for (const project of [
+    await sdk.loadProjectConfig(configPath),
+    sdk.resolveProjectConfig(input),
+  ]) {
+    assert.equal(project.options.subagents, 0);
+    assert.equal(project.options.failureSeverity, "high");
+    assert.equal(project.sources["scan.deep.subagents_per_worker"], "project");
+    assert.equal(project.sources["output.directory"], "default");
+    assert.ok(Object.isFrozen(project.sources));
+  }
+  assert.equal(typeof server.SqliteFindingsStore, "function");
+  const { OpenAiFindingEmbedder } = server;
+  const finding = { description: "🔒 café 中文 ".repeat(1800) };
+  const chunks = [];
+  const embedder = new OpenAiFindingEmbedder(
+    "synthetic",
+    async (_url, init) => {
+      const { model, dimensions, input } = JSON.parse(init.body);
+      chunks.push(...input);
+      return Response.json({
+        model,
+        data: input.map((_, index) => ({
+          index,
+          embedding: Array(dimensions).fill(1),
+        })),
+      });
+    },
+  );
+  await embedder.embed([finding]);
+  assert.deepEqual(
+    chunks.map((chunk) => chunk.length),
+    [8192, 813],
+  );
+  // Generated with js-tiktoken 1.0.21 using cl100k_base on JSON.stringify(finding).
+  // The installed-package job runs in a clean checkout with no SDK build dependencies.
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(chunks.flat())).digest("hex"),
+    "ed8b5af712556ad433415337fcc69ea7a564c89f892855eea729c6d5c49bcf04",
+    "Installed embedding token IDs differ from the upstream cl100k_base encoding.",
+  );
+
+  assert.equal(
+    typeof installedManifest.bin?.["codex-security"],
+    "string",
+    "Installed package must declare the codex-security launcher.",
+  );
+  const launcher = resolve(
+    installedRoot,
+    installedManifest.bin["codex-security"],
+  );
+  assert.ok(
+    launcher.startsWith(`${installedRoot}${sep}`),
+    "Installed CLI launcher must remain inside its package.",
+  );
+  assert.equal(
+    (await stat(launcher)).isFile(),
+    true,
+    "Installed package must contain its declared CLI launcher.",
+  );
+
+  const shim = join(
+    consumer,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
+  );
+  const launchEnvironment = {
+    ...process.env,
+    NODE_OPTIONS: "--preserve-symlinks-main --no-experimental-detect-module",
+    NODE_USE_ENV_PROXY: undefined,
+  };
+  for (const name of ["codex-security", "cs"]) {
+    const help = await verifyInstalledCli(
+      consumer,
+      launchEnvironment,
+      name,
+      packageManifest.version,
+    );
+    assert.match(help, /\bpublish\b/u);
+    assert.match(help, /\bdedupe\b/u);
+    assert.match(help, /\bpolicy\b/u);
+  }
+
+  const scopedVersion = run(
+    npm.command,
+    [
+      ...npm.args,
+      "exec",
+      "--offline",
+      "--no",
+      "--",
+      packageManifest.name,
+      "--version",
+    ],
+    { cwd: consumer, capture: true },
+  );
+  assert.equal(scopedVersion.trim(), packageManifest.version);
+
+  const preload = join(consumer, "unavailable-cwd.mjs");
+  await writeFile(
+    preload,
+    [
+      "const originalCwd = process.cwd;",
+      'Object.defineProperty(process, "cwd", {',
+      "  value() {",
+      '    if (/[\\\\/]dist[\\\\/]cli\\.js:/u.test(new Error().stack ?? "")) {',
+      '      throw new Error("working directory is unavailable");',
+      "    }",
+      "    return originalCwd.call(process);",
+      "  },",
+      "});\n",
+    ].join("\n"),
+  );
+  const failed = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      pathToFileURL(preload).href,
+      process.platform === "win32" ? launcher : shim,
+      "scan",
+    ],
+    {
+      cwd: consumer,
+      env: launchEnvironment,
+      encoding: "utf8",
+      timeout: PACKAGE_SMOKE_TIMEOUT_MS,
+      windowsHide: true,
+    },
+  );
+  assert.equal(failed.status, 2, failed.stderr);
+  assert.equal(failed.stdout, "");
+  assert.equal(failed.stderr, "working directory is unavailable\n");
+
+  function runLauncher(args, env, input) {
+    return run(process.execPath, [launcher, ...args], {
+      input,
+      cwd: consumer,
+      capture: true,
+      env,
+    });
+  }
+
+  const policyHelp = runLauncher(["policy", "--help"]);
+  assert.match(policyHelp, /SECURITY\.md/u);
+  const policyTarget = join(consumer, "policy-target");
+  await mkdir(policyTarget);
+  const policyPreflight = JSON.parse(
+    runLauncher(
+      ["policy", policyTarget, "--auth", "chatgpt", "--dry-run", "--json"],
+      {
+        ...process.env,
+        CODEX_SECURITY_STATE_DIR: join(consumer, "policy-state"),
+      },
+    ),
+  );
+  assert.equal(
+    policyPreflight.targetPath,
+    join(await realpath(policyTarget), "SECURITY.md"),
+  );
+  assert.equal(policyPreflight.dryRun, true);
+  assert.deepEqual(await readdir(policyTarget), []);
+
+  const starterPath = join(consumer, "codex-security.yaml");
+  const starter = JSON.parse(runLauncher(["init", "--json"]));
+  // Compare file identities across symlink aliases and Windows short names.
+  const canonicalStarterPath = await realpath(starterPath);
+  assert.equal(await realpath(starter.path), canonicalStarterPath);
+  const nestedDirectory = join(consumer, "settings");
+  await mkdir(nestedDirectory);
+  const nestedPath = join(nestedDirectory, "security.json");
+  runLauncher(["init", nestedPath, "--json"]);
+  const nestedConfig = JSON.parse(await readFile(nestedPath, "utf8"));
+  assert.equal(
+    await realpath(resolve(nestedDirectory, nestedConfig.$schema)),
+    await realpath(
+      join(installedRoot, "schemas", "project-config.schema.json"),
+    ),
+  );
+
+  await writeFile(nestedPath, JSON.stringify({ scan: { mode: "deep" } }));
+  const info = (args) =>
+    JSON.parse(
+      runLauncher(["info", ...args, "--json"], {
+        ...process.env,
+        CODEX_SECURITY_PROJECT_CONFIG: starterPath,
+      }),
+    ).configuration;
+  const fromEnv = info([]);
+  assert.equal(await realpath(fromEnv.path), canonicalStarterPath);
+  assert.equal(fromEnv.settings.mode, "standard");
+  assert.equal(fromEnv.sources["scan.mode"], "default");
+  const explicit = info(["-c", nestedPath]);
+  assert.equal(await realpath(explicit.path), await realpath(nestedPath));
+  assert.equal(explicit.settings.mode, "deep");
+  assert.equal(explicit.sources["scan.mode"], "project");
+
+  const publicationScan = join(consumer, "publication-scan");
+  await cp(
+    join(installedRoot, "_bundled_plugin", "examples", "completed-scan"),
+    publicationScan,
+    { recursive: true },
+  );
+  if (process.platform !== "win32") await chmod(publicationScan, 0o700);
+  const trackingIds = run(
+    process.execPath,
+    [
+      join(installedRoot, "_bundled_plugin", "mcp", "helpers.mjs"),
+      "validate-tracking-source",
+      publicationScan,
+    ],
+    {
+      cwd: consumer,
+      capture: true,
+      env: {
+        ...process.env,
+        PATH: "",
+        PYTHON: join(consumer, "unavailable-python"),
+      },
+    },
+  );
+  assert.equal(trackingIds, "csf_852f90d6e1177502ff113d4a\n");
+  assert.match(runLauncher(["publish", "scan", "--help"]), /--skip-existing/u);
+  const missingHistory = spawnSync(
+    process.execPath,
+    [
+      launcher,
+      "publish",
+      "check",
+      publicationScan,
+      "--to",
+      "linear",
+      "--linear-team",
+      "team-example",
+      "--json",
+    ],
+    {
+      cwd: consumer,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CODEX_SECURITY_LINEAR_API_KEY: "",
+        CODEX_SECURITY_STATE_DIR: join(consumer, "publication-state"),
+      },
+      timeout: PACKAGE_SMOKE_TIMEOUT_MS,
+      windowsHide: true,
+    },
+  );
+  assert.equal(missingHistory.status, 2, missingHistory.stderr);
+  assert.match(missingHistory.stderr, /scan-history database does not exist/u);
+  await assert.rejects(stat(join(consumer, "publication-state")), {
+    code: "ENOENT",
+  });
+
+  const networkGuard = join(consumer, "reject-publication-network.cjs");
+  await writeFile(
+    networkGuard,
+    'globalThis.fetch = async () => { throw new Error("Publication dry runs must not make network requests."); };\n',
+  );
+  const directPublicationText = run(
+    process.execPath,
+    [
+      "--require",
+      networkGuard,
+      launcher,
+      "publish",
+      "scan",
+      publicationScan,
+      "--to",
+      "linear",
+      "--linear-team",
+      "team-example",
+      "--project",
+      "project-example",
+      "--linear-api-key",
+      "lin_api_SYNTHETIC_INSTALLED_OVERRIDE",
+      "--linear-assignee",
+      "security@example.test",
+      "--dry-run",
+      "--json",
+    ],
+    {
+      cwd: consumer,
+      capture: true,
+      env: {
+        ...process.env,
+        CODEX_SECURITY_STATE_DIR: join(consumer, "publication-state"),
+        CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_INSTALLED_ENV",
+      },
+    },
+  );
+  const publication = JSON.parse(directPublicationText);
+  assert.equal(publication.scanId, "scan_example_001");
+  assert.equal(publication.uploadId, publication.scanId);
+  assert.deepEqual(publication.destination, {
+    type: "linear",
+    teamId: "team-example",
+    projectId: "project-example",
+  });
+  assert.equal(publication.dryRun, true);
+  assert.equal(publication.counts.findings, 1);
+  assert.equal(publication.counts.created, 0);
+  assert.match(publication.issues[0].title, /^\[Codex Security\]\[HIGH\] /u);
+  assert.doesNotMatch(
+    directPublicationText,
+    /lin_api_|security@example\.test/u,
+  );
+
+  function runSmokeScript(script, args, options) {
+    run(process.execPath, [join(packageRoot, "scripts", script), ...args], {
+      cwd: consumer,
+      ...options,
+    });
+  }
+
+  let credentialLockState = join(consumer, "credential-lock-state");
+  if (process.platform === "win32" && !process.versions.bun) {
+    // Exercise a long SQLite guard while the canonical home fits the ACL tools' path limit.
+    const state = join(await realpath(consumer), "credential-lock-state");
+    const padding = Math.max(0, 240 - join(state, "codex-home").length - 1);
+    credentialLockState = join(state, "x".repeat(padding));
+  }
+  runSmokeScript("fixtures/credential-lock.mjs", [
+    pathToFileURL(join(installedRoot, "dist", "runtime.js")).href,
+    credentialLockState,
+  ]);
+
+  runSmokeScript("fixtures/package-behavior.mjs", [installedRoot, consumer]);
+  runSmokeScript("smoke-hosted-package.mjs", [installedRoot]);
+  runSmokeScript("smoke-hosted-remediation.mjs", [installedRoot]);
+  await smokeStackRun({ installedRoot, launcher, consumer, run });
+  await smokeNestedDeepScanWorker(installedRoot, consumer, sdk);
+
+  if (process.platform === "darwin" && process.arch === "arm64") {
+    runSmokeScript("fixtures/package-review-items.mjs", [installedRoot], {
+      env: { ...process.env, CODEX_MCP_NODE_PATH: process.execPath },
+    });
+  }
+
+  runSmokeScript("fixtures/package-deep-scan.mjs", [installedRoot], {
+    timeout: PACKAGE_SMOKE_DEEP_SCAN_TIMEOUT_MS,
+  });
+
+  console.log(
+    `Validated installed ${packageManifest.name}@${packageManifest.version}: public import, NodeNext types, CLI, SDK lifecycle, credential locking, hosted scans, ${expectedPluginFiles.length} bundled plugin files, MCP initialization, bundled Codex version, and a nested worker without global codex.`,
+  );
+} catch (error) {
+  // A timed-out child can leave Windows handles open. Report the smoke failure
+  // before cleanup so an EBUSY error cannot hide its cause.
+  console.error(error);
+  throw error;
+} finally {
+  await rm(consumer, {
+    recursive: true,
+    force: true,
+    maxRetries: 10,
+    retryDelay: 100,
+  });
+}
